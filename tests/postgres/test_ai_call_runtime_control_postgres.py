@@ -23,6 +23,7 @@ from app.api.v1.ai_call.model import (
     AiCallHandoffModel,
     AiCallPromptProfileModel,
     AiCallRecordingModel,
+    AiCallRecordingTrackModel,
     AiCallRecordModel,
 )
 from app.api.v1.ai_call.outbound.attempt_reconciler import (
@@ -561,6 +562,7 @@ async def _reset_repository_schema(engine) -> None:
         AiCallHandoffAgentModel.__table__,
         AiCallHandoffModel.__table__,
         AiCallEventModel.__table__,
+        AiCallRecordingTrackModel.__table__,
         AiCallRecordingModel.__table__,
         AiCallRecordModel.__table__,
     )
@@ -6567,6 +6569,192 @@ async def test_postgres_wakeup_latency_measurement() -> None:
             await dispatcher.stop()
         if runtime_started:
             await runtime.stop()
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("recording_enabled", [False, True])
+async def test_interrupted_agent_attach_cannot_block_shared_sip_cleanup(
+    recording_enabled: bool,
+) -> None:
+    """AI 接入中断后，SIP 挂断和其他清理仍要推进。"""
+
+    class InterruptedAgent(DeterministicDbOnlyProviderStub):
+        main_recording_enabled = recording_enabled
+        _DESTROY_EFFECT_TYPES = DeterministicDbOnlyProviderStub._DESTROY_EFFECT_TYPES | {
+            "STOP_EGRESS",
+            "STOP_TRACK_EGRESS",
+        }
+        hangup_confirmed = False
+        agent_disconnected = True
+
+        async def apply(self, effect):
+            if effect.call_id != start.call_id:
+                return await super().apply(effect)
+            if effect.effect_type == "ATTACH_AGENT_PARTICIPANT":
+                if not effect.reconcile_only:
+                    raise ConnectionError("agent start interrupted")
+                return ProviderObservation(ProviderObservationKind.RESOURCE_ABSENT)
+            if effect.effect_type == "HANGUP_SIP":
+                if not self.hangup_confirmed:
+                    return ProviderObservation(
+                        ProviderObservationKind.UNCERTAIN, retry_after=timedelta(minutes=1)
+                    )
+                assert effect.reconcile_only
+            if effect.effect_type == "DISCONNECT_AGENT_PARTICIPANT" and not self.agent_disconnected:
+                return ProviderObservation(ProviderObservationKind.ACCEPTED)
+            return await super().apply(effect)
+
+    engine = create_async_engine(_async_dsn(), isolation_level="READ COMMITTED")
+    await _reset_repository_schema(engine)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory.begin() as session:
+            await _insert_sip_line(session, line_id=704, max_concurrency=1)
+            worker = await WorkerRegistryRepository(session).register(
+                WorkerRegistration(
+                    deployment_instance_id="agent-interrupted",
+                    startup_id=UUID("c0000000-3333-4333-8333-333333333333"),
+                    capacity=2,
+                    cleanup_capacity=1,
+                )
+            )
+            start = await RuntimeCommandRepository(session).create_start_call(
+                _direct_sip_intent(
+                    idempotency_key="start:agent-interrupted",
+                    payload={"line_id": 704},
+                )
+            )
+        dispatcher = DispatcherControlService(factory)
+        assert await dispatcher.run_once() == 1
+        provider = InterruptedAgent()
+        runtime = RuntimeControlService(
+            worker_id=worker.worker_id,
+            registry=RuntimeRegistry(),
+            session_factory=factory,
+            provider=provider,
+        )
+        with pytest.raises(ConnectionError, match="agent start interrupted"):
+            await runtime.run_once()
+        assert await runtime.run_once() == 1  # 接入动作租约尚未过期，SIP 已创建。
+        reservation = select(AiCallSipLineReservationModel.status).where(
+            AiCallSipLineReservationModel.call_id == start.call_id
+        )
+        async with factory.begin() as session:
+            assert await session.scalar(reservation) == "ACTIVE"
+            await session.execute(
+                text(
+                    "update ai_call_runtime_effect set processing_expires_at=clock_timestamp() "
+                    "where call_id=:call_id and effect_type='ATTACH_AGENT_PARTICIPANT'"
+                ),
+                {"call_id": start.call_id},
+            )
+        assert await runtime.run_once() == 1  # 只读核对未找到 AI 参与者。
+        async with factory.begin() as session:
+            await RuntimeCommandRepository(session).request_end(
+                EndCallIntent(
+                    tenant_id="tenant-a",
+                    call_id=start.call_id,
+                    source="livekit_webhook",
+                    end_reason="sip_participant_left",
+                    dedupe_key="agent-interrupted:sip-left",
+                )
+            )
+        assert await runtime.run_once() == 1
+        async with factory.begin() as session:
+            hangup = await session.scalar(
+                select(AiCallRuntimeEffectModel).where(
+                    AiCallRuntimeEffectModel.call_id == start.call_id,
+                    AiCallRuntimeEffectModel.effect_type == "HANGUP_SIP",
+                )
+            )
+            assert hangup is not None and hangup.attempt_count == 1
+            if recording_enabled:
+                assert {"STOP_EGRESS", "STOP_TRACK_EGRESS"} <= {
+                    c["effect_type"] for c in provider.calls
+                }
+            assert await session.scalar(reservation) != "RELEASED"
+            waiting = await RuntimeCommandRepository(session).create_start_call(
+                _direct_sip_intent(
+                    idempotency_key="start:waiting-for-line",
+                    payload={"line_id": 704},
+                )
+            )
+        assert await dispatcher.run_once() == 0
+        provider.hangup_confirmed = True
+        async with factory.begin() as session:
+            await session.execute(
+                text(
+                    "update ai_call_runtime_effect set reconcile_after=clock_timestamp() "
+                    "where id=:id"
+                ),
+                {"id": hangup.id},
+            )
+        for _ in range(3):
+            await runtime.run_once()
+            async with factory() as session:
+                if await session.scalar(reservation) == "RELEASED":
+                    break
+        async with factory.begin() as session:
+            assert await session.scalar(reservation) == "RELEASED"
+            assert not any(c["effect_type"] == "DELETE_ROOM" for c in provider.calls)
+            # 模拟保护期结束，避免测试实际等待一个租约周期。
+            await session.execute(
+                text(
+                    "update ai_call_runtime_effect set created_at=created_at - interval '1 minute', "
+                    "reconcile_after=clock_timestamp() + interval '1 minute' "
+                    "where call_id=:call_id and effect_type in "
+                    "('DISCONNECT_AGENT_PARTICIPANT','ATTACH_AGENT_PARTICIPANT')"
+                ),
+                {"call_id": start.call_id},
+            )
+        assert await dispatcher.run_once() == 1
+
+        # 中途重新发现参与者，必须重新累计断开确认。
+        for disconnected, expected in ((True, 1), (False, 0), (True, 1), (True, 2)):
+            provider.agent_disconnected = disconnected
+            async with factory.begin() as session:
+                await session.execute(
+                    text(
+                        "update ai_call_runtime_effect set reconcile_after=clock_timestamp() "
+                        "where call_id=:call_id and effect_type='DISCONNECT_AGENT_PARTICIPANT'"
+                    ),
+                    {"call_id": start.call_id},
+                )
+            await runtime.run_once()
+            async with factory() as session:
+                count = await session.scalar(
+                    select(AiCallRuntimeEffectModel.absence_observation_count).where(
+                        AiCallRuntimeEffectModel.call_id == start.call_id,
+                        AiCallRuntimeEffectModel.effect_type == "DISCONNECT_AGENT_PARTICIPANT",
+                    )
+                )
+                assert count == expected
+        await runtime.run_once()
+        async with factory() as session:
+            record = await session.scalar(
+                select(AiCallRecordModel).where(AiCallRecordModel.call_id == start.call_id)
+            )
+            assert record.resource_cleanup_status == "clean"
+            assert record.runtime_owner_id is None
+            assert record.runtime_capacity_class == "none"
+            assert await session.scalar(reservation) == "RELEASED"
+            assert (
+                await session.scalar(
+                    select(AiCallSipLineReservationModel.status).where(
+                        AiCallSipLineReservationModel.call_id == waiting.call_id
+                    )
+                )
+                == "ACTIVE"
+            )
+            assert (
+                await session.scalar(
+                    select(AiCallRuntimeWorkerModel.active_call_count).where(
+                        AiCallRuntimeWorkerModel.worker_id == worker.worker_id
+                    )
+                )
+                == 1
+            )
+    finally:
         await engine.dispose()
 
 

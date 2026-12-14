@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import and_, case, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -372,6 +372,14 @@ class RuntimeEffectRepository:
                     eligible_status,
                 )
                 .order_by(
+                    # 结束后优先处理等待最久的动作，避免创建查询一直抢在挂断前面。
+                    # 启动阶段仍按原顺序执行，销毁依赖由下方的原子领取条件保证。
+                    case(
+                        (
+                            AiCallRecordModel.terminal_requested_at.is_not(None),
+                            AiCallRuntimeEffectModel.updated_at,
+                        )
+                    ),
                     AiCallRuntimeEffectModel.execution_phase,
                     AiCallRuntimeEffectModel.id,
                 )
@@ -644,6 +652,17 @@ class RuntimeEffectRepository:
             if source is None:
                 raise EffectRegistrationError("destroy effect has no source create effect")
             self._apply_destroy_observation(effect, source, observation, now)
+        if (
+            record.terminal_requested_at is not None
+            and effect.status == EffectStatus.RECONCILE_REQUIRED
+            and effect.effect_type in {
+                "ATTACH_AGENT_PARTICIPANT",
+                "DISCONNECT_AGENT_PARTICIPANT",
+            }
+        ):
+            effect.reconcile_after = max(
+                effect.reconcile_after or now, now + timedelta(seconds=1)
+            )
         self._apply_reservation_observation(reservation, effect, observation, now)
         await self._recording_repository.project(
             record=record,
@@ -1046,6 +1065,18 @@ class RuntimeEffectRepository:
         observation: ProviderObservation,
         now: datetime,
     ) -> None:
+        # 接入中断时可能没有创建截止时间。接入查询只要一端缺失就报告缺失，
+        # 断开查询则会核对本地和远端。自登记断开起保留一个执行租约，
+        # 只累计保护期后发起的连续断开确认。updated_at 在领取时由数据库写入。
+        confirm_agent_absence = (
+            effect.effect_type == "DISCONNECT_AGENT_PARTICIPANT"
+            and source.effect_type == "ATTACH_AGENT_PARTICIPANT"
+            and source.status == EffectStatus.RECONCILE_REQUIRED
+            and source.reconcile_deadline_at is None
+            and effect.create_protection_deadline_at is None
+            and effect.updated_at >= effect.created_at + self._processing_lease_ttl
+            and observation.kind == ProviderObservationKind.TERMINAL_CONFIRMED
+        )
         quiet = _create_is_quiet(source, now) and (
             effect.create_protection_deadline_at is None
             or now >= effect.create_protection_deadline_at
@@ -1056,13 +1087,19 @@ class RuntimeEffectRepository:
             effect.reconcile_after = now + observation.retry_after
             effect.error_message = observation.error_message
             effect.absence_observation_count = 0
-        elif not quiet:
+        elif not quiet and not confirm_agent_absence:
             effect.status = EffectStatus.RECONCILE_REQUIRED
             effect.reconcile_after = now + observation.retry_after
             effect.absence_observation_count = 0
-        elif observation.kind == ProviderObservationKind.RESOURCE_ABSENT:
+        elif confirm_agent_absence or observation.kind == ProviderObservationKind.RESOURCE_ABSENT:
             effect.absence_observation_count += 1
             if effect.absence_observation_count >= self._required_absence_observations:
+                if confirm_agent_absence:
+                    source.status = EffectStatus.FAILED
+                    source.error_message = "no_resource"
+                    source.reconcile_after = None
+                    source.absence_confirmed_at = now
+                    source.updated_at = now
                 effect.status = EffectStatus.APPLIED
                 effect.absence_confirmed_at = now
                 effect.terminal_confirmed_at = now
