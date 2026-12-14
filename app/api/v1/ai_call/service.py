@@ -78,6 +78,7 @@ from app.services.ai_call.prompt_optimization import (
     build_prompt_optimizer,
     scene_editor_deepseek_key,
 )
+from app.services.ai_call.prompt_variables import bind_variables
 from app.services.ai_call.record_service import AiCallRecordService
 from app.services.ai_call.recording_service import AiCallRecordingService
 from app.services.ai_call.recov_collection_prompt import RecovCollectionPostgresPromptStore
@@ -655,6 +656,7 @@ class AiCallService:
             if (existing := await replay()) is not None:
                 return existing
             raise
+        await bind_variables(repository.db, tenant_id, values)
         ready = module is None and not missing_fields(values)
         try:
             async with repository.db.begin_nested():
@@ -733,6 +735,7 @@ class AiCallService:
             values,
             current_id=profile_id,
         )
+        await bind_variables(repository.db, tenant_id, values, previous=existing)
         missing = missing_fields(values)
         if existing.lifecycle_status == "READY" and missing:
             raise CustomException(msg="已可用场景的开场白和业务提示词不能为空", status_code=400,
@@ -910,7 +913,8 @@ class AiCallService:
         self._check_prompt_revision(profile, values.get("expected_revision"))
         if "name" in values or "creation_key" in values:
             raise CustomException(msg="已有场景模块保存不能修改名称或创建标识", status_code=400)
-        fields = module_values(values, profile.variables_json)
+        # 以合并后的三段正文重新绑定公共变量，避免旧表头和已移除的定义参与冲突检查。
+        fields = module_values(values)
         knowledge_hash = fields.pop("knowledge_version_snapshot_hash", None)
         saved = self._profile_values_from_snapshot(self._prompt_profile_snapshot(profile))
         saved.pop("variables_json")
@@ -1135,6 +1139,7 @@ class AiCallService:
                 current_profile,
                 summaries.get(current_profile.id),
             )
+        await bind_variables(repository.db, tenant_id, values, restore=True, previous=current_profile)
         from_version_id = current_profile.current_version_id
         try:
             async with repository.db.begin_nested():

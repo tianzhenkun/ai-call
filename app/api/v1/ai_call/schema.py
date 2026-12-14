@@ -685,6 +685,10 @@ class PromptVariableDefinition(AiCallBaseSchema):
         return self
 
 
+class PromptVariableWriteRequest(PromptVariableDefinition):
+    expected_revision: int = Field(ge=0)
+
+
 class PromptProfileBaseRequest(AiCallBaseSchema):
     model_config = ConfigDict(extra="forbid")
 

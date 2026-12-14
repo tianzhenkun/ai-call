@@ -117,6 +117,8 @@ class TaskConfigRequest(OutboundSchema):
     phone_number: str | None = None
     customer_name: str | None = Field(default=None, max_length=255)
 
+    business_params: dict[str, str] = Field(default_factory=dict, max_length=100)
+
     @field_validator("task_name", "scene_code", "voice", "rule_id")
     @classmethod
     def strip_required_text(cls, value: str) -> str:
@@ -143,6 +145,8 @@ class TaskConfigRequest(OutboundSchema):
                 raise ValueError("名单外呼暂不支持 Web 接听")
             self.phone_number = None
             self.customer_name = None
+            if self.business_params:
+                raise ValueError("名单外呼请在文件中填写变量")
         elif self.answer_mode == "linphone" and not self.phone_number:
             raise ValueError("Linphone 接听任务必须提供 phoneNumber")
         elif self.answer_mode == "web":
@@ -151,6 +155,8 @@ class TaskConfigRequest(OutboundSchema):
 
     def config_dict(self) -> dict:
         result = self.model_dump(mode="json", by_alias=True)
+        if not self.business_params:
+            result.pop("businessParams", None)
         if self.model is None:
             result.pop("model", None)
         if self.task_mode == "batch" or self.answer_mode == "web":

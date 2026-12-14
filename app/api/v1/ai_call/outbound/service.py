@@ -27,6 +27,7 @@ from app.services.ai_call.livekit_sip import (
     SipOutboundConfig,
     validate_sip_outbound_preflight,
 )
+from app.services.ai_call.prompt_variables import BUILTINS, check_params, profile_keys
 from app.utils.id_util import generate_snowflake_id
 
 from .model import AiCallOutboundValidationModel, AiCallOutboundValidationRowModel
@@ -39,8 +40,6 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024
 DEFAULT_PARSE_BATCH_SIZE = 500
 TEMP_FILE_PREFIX = "ai-call-outbound-"
 PHONE_PATTERN = re.compile(r"^1[3-9]\d{9}$")
-PROMPT_VARIABLE_RE = re.compile(r"\{\{([A-Za-z][A-Za-z0-9_]*)\}\}")
-LEGACY_VARIABLE_LABELS = {"customerName": "客户名称"}
 
 
 def _now() -> datetime:
@@ -349,6 +348,10 @@ class OutboundValidationService:
                 reasons.append(preflight.message or "SIP 外呼配置不合法")
         if customer_name and len(customer_name) > 100:
             reasons.append("客户名称不能超过100个字符")
+        try:
+            check_params(business_params)
+        except CustomException as exc:
+            reasons.append(exc.msg)
         for label, key in variable_columns.items():
             if not business_params.get(key):
                 reasons.append(f"{label}不能为空")
@@ -804,20 +807,9 @@ class OutboundValidationService:
             for item in variables
             if isinstance(item, dict) and item.get("key") and item.get("label")
         }
-        referenced = set(
-            PROMPT_VARIABLE_RE.findall(
-                "\n".join(
-                    [
-                        profile.opening_message or "",
-                        profile.product_info or "",
-                        profile.prompt_text or "",
-                    ]
-                )
-            )
-        )
         return {
-            labels_by_key.get(key) or LEGACY_VARIABLE_LABELS.get(key) or key: key
-            for key in sorted(referenced)
+            BUILTINS.get(key) or labels_by_key.get(key) or key: key
+            for key in sorted(profile_keys(profile))
         }
 
     @staticmethod

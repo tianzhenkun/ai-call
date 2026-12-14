@@ -1943,6 +1943,19 @@ class AiCallPromptProfileModel(MappedBase):
     )
 
 
+class AiCallPromptVariableLibraryModel(MappedBase):
+    """每租户一行，场景保存与变量写入共用行锁。"""
+
+    __tablename__ = "ai_call_prompt_variable_library"
+    __permission_strategy__ = None
+
+    tenant_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    definitions_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
 class AiCallPromptCommonConfigModel(MappedBase):
     """AI Call 租户通用业务提示词模板。"""
 

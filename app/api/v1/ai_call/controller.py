@@ -111,6 +111,7 @@ from .schema import (
     PromptProfilePreviewOut,
     PromptProfilePreviewRequest,
     PromptProfileRevisionRequest,
+    PromptVariableWriteRequest,
     PromptProfileUpdateRequest,
     PromptProfileVersionApplicationOut,
     PromptProfileVersionDetailOut,
@@ -629,6 +630,65 @@ async def _after_call_record_operator_scope(auth: AuthSchema) -> str | None:
     if profile is None:
         raise CustomException(msg="当前账号未开通坐席功能", code=10403, status_code=403)
     return profile.agent_identity
+
+
+@AiCallRouter.get("/prompt-variables", summary="查询租户公共变量和引用场景")
+async def list_prompt_variables(
+    auth: Annotated[AuthSchema, Depends(get_prompt_manager)],
+    db: Annotated[AsyncSession, Depends(ai_call_db_getter)],
+) -> JSONResponse:
+    from app.services.ai_call.prompt_variables import get_library
+
+    tenant_id, _ = _identity(auth)
+    return SuccessResponse(data=await get_library(db, tenant_id))
+
+
+async def _write_variable(auth, db, revision, old_key=None, variable=None):
+    from lingchen_sdk.auth import AssetWritePolicy
+
+    from app.services.ai_call.prompt_variables import change_library
+
+    tenant_id, user_id = _identity(auth)
+
+    def authorize(owner):
+        if getattr(auth, "data_view", None) is not None:
+            auth.assert_writable(
+                owner, policy=AssetWritePolicy.SHARED_LIBRARY, resource_code="reach:prompt",
+                resource_label="公共变量", action="修改" if variable else "删除",
+            )
+
+    return SuccessResponse(data=await change_library(
+        db, tenant_id, user_id, revision=revision, old_key=old_key, variable=variable, authorize=authorize,
+    ))
+
+
+@AiCallRouter.post("/prompt-variables", summary="新增公共变量")
+async def create_prompt_variable(
+    request: PromptVariableWriteRequest,
+    auth: Annotated[AuthSchema, Depends(get_prompt_manager)],
+    db: Annotated[AsyncSession, Depends(ai_call_db_getter)],
+) -> JSONResponse:
+    return await _write_variable(auth, db, request.expected_revision, variable=request)
+
+
+@AiCallRouter.put("/prompt-variables/{key}", summary="修改公共变量")
+async def update_prompt_variable(
+    key: str,
+    request: PromptVariableWriteRequest,
+    auth: Annotated[AuthSchema, Depends(get_prompt_manager)],
+    db: Annotated[AsyncSession, Depends(ai_call_db_getter)],
+) -> JSONResponse:
+    return await _write_variable(auth, db, request.expected_revision, key, request)
+
+
+@AiCallRouter.delete("/prompt-variables/{key}", summary="删除未使用的公共变量")
+async def delete_prompt_variable(
+    key: str,
+    expected_revision: Annotated[int, Query(alias="expectedRevision", ge=0)],
+    auth: Annotated[AuthSchema, Depends(get_prompt_manager)],
+    db: Annotated[AsyncSession, Depends(ai_call_db_getter)],
+) -> JSONResponse:
+    return await _write_variable(auth, db, expected_revision, key)
 
 
 @AiCallRouter.get(

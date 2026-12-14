@@ -32,6 +32,7 @@ from app.services.ai_call.livekit_sip import (
     SipOutboundConfig,
     validate_sip_outbound_preflight,
 )
+from app.services.ai_call.prompt_variables import check_params, profile_keys
 from app.services.ai_call.realtime_model import REACH_REALTIME_MODEL, validate_realtime_model
 from app.services.ai_call.sqlite_serialization import begin_sqlite_immediate_write
 from app.services.ai_call.task_billing import query_task_billing
@@ -286,7 +287,25 @@ class OutboundRuleTaskService:
                 msg="手机号格式错误",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        await self._resolve_references(db, tenant_id, request, user_id=user_id)
+        _, prompt, _ = await self._resolve_references(db, tenant_id, request, user_id=user_id)
+        keys = profile_keys(prompt)
+        params = {key: value.strip() for key, value in request.business_params.items()}
+        allowed = keys - {"customerName"}
+        if request.answer_mode == "linphone":
+            allowed.discard("phone")
+        if params.keys() - allowed:
+            raise CustomException(msg="存在场景未引用或与系统字段重复的变量，请重新选择提示词", status_code=400)
+        if request.customer_name:
+            params["customerName"] = request.customer_name
+        if "phone" in keys and request.answer_mode == "linphone":
+            params["phone"] = request.phone_number
+        missing = sorted(key for key in keys if not params.get(key))
+        if missing:
+            labels = {item["key"]: item["label"] for item in self._load_list(prompt.variables_json)}
+            raise CustomException(
+                msg="请填写变量：" + "、".join(labels.get(key, key) for key in missing), status_code=400,
+            )
+        check_params(params)
         line = (
             await self.line_service.resolve_default(db, tenant_id)
             if request.answer_mode == "linphone"
@@ -329,9 +348,7 @@ class OutboundRuleTaskService:
             row_number=1,
             phone_number=request.phone_number,
             customer_name=request.customer_name,
-            business_params_json=_json(
-                {"customerName": request.customer_name} if request.customer_name else {}
-            ),
+            business_params_json=_json(params),
             normalized_phone=request.phone_number,
             is_valid=True,
             reasons_json=None,
@@ -551,6 +568,7 @@ class OutboundRuleTaskService:
             tenant_id=tenant_id,
             validation_id=validation_id,
             task_id=task.id,
+            required_keys=profile_keys(prompt),
             sip_config=sip_config,
         )
         if task.total_targets != validation.valid_target_count:
@@ -663,6 +681,7 @@ class OutboundRuleTaskService:
         validation_id: int,
         task_id: int,
         sip_config: SipOutboundConfig | None,
+        required_keys: set[str],
     ) -> int:
         last_id = 0
         copied = 0
@@ -682,6 +701,11 @@ class OutboundRuleTaskService:
             ).all()
             if not rows:
                 return copied
+            for row in rows:
+                params = self._load_object(row.business_params_json or "{}")
+                if any(not params.get(k) for k in required_keys) or params.keys() - required_keys - {"customerName"}:
+                    raise CustomException(msg="提示词变量已变化，请重新校验名单", status_code=409)
+                check_params(params)
             if sip_config is not None:
                 for row in rows:
                     self._ensure_sip_target_allowed(
