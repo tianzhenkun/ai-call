@@ -128,6 +128,7 @@ class SipOutboundDialer:
             try:
                 await service.create_sip_session(
                     tenant_id=request.tenant_id,
+                    user_id=request.created_by,
                     callee_phone_number=request.phone_number,
                     voice=request.voice,
                     **({"model": request.model} if request.model is not None else {}),

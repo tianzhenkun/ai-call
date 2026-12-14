@@ -8,7 +8,7 @@ import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
@@ -85,6 +85,9 @@ class ReachCreditUsageOutboxModel(MappedBase):
         BigInteger, primary_key=True, default=generate_snowflake_id, autoincrement=False
     )
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="USER", server_default="USER"
+    )
     owner_id: Mapped[str] = mapped_column(String(64), nullable=False)
     product_code: Mapped[str] = mapped_column(String(64), nullable=False)
     scenario_code: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -216,12 +219,19 @@ class CreditMeteringClient:
             raise CreditMeteringUnavailable("计费服务响应缺少data")
         return data
 
-    async def require_eligible(self, *, tenant_id: str, owner_id: str) -> None:
+    async def require_eligible(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        owner_type: str = CREDIT_OWNER_TYPE,
+    ) -> None:
+        normalized_owner_type = (owner_type or CREDIT_OWNER_TYPE).strip().upper()
         result = await self.post(
             CREDIT_ELIGIBILITY_PATH,
             {
                 "tenantId": tenant_id,
-                "ownerType": CREDIT_OWNER_TYPE,
+                "ownerType": normalized_owner_type,
                 "ownerId": owner_id,
                 "productCode": CREDIT_PRODUCT_CODE,
                 "scenarioCode": CREDIT_SCENARIO_CODE,
@@ -242,10 +252,16 @@ class CreditMeteringClient:
 
 
 async def require_credit_eligible_for_request(
-    client: CreditMeteringClient, *, tenant_id: str, owner_id: str
+    client: CreditMeteringClient,
+    *,
+    tenant_id: str,
+    owner_id: str,
+    owner_type: str = CREDIT_OWNER_TYPE,
 ) -> None:
     try:
-        await client.require_eligible(tenant_id=tenant_id, owner_id=owner_id)
+        await client.require_eligible(
+            tenant_id=tenant_id, owner_id=owner_id, owner_type=owner_type
+        )
     except CreditAdmissionDenied as exc:
         data: dict[str, object] = {"creditReason": exc.reason_code}
         for key in ("availablePoints", "minimumStartPoints"):
@@ -257,12 +273,21 @@ async def require_credit_eligible_for_request(
 
 
 async def prepare_outbound_credit_resume(
-    session: AsyncSession, *, client: CreditMeteringClient, tenant_id: str, owner_id: str,
+    session: AsyncSession,
+    *,
+    client: CreditMeteringClient,
+    tenant_id: str,
+    owner_id: str,
+    owner_type: str = CREDIT_OWNER_TYPE,
 ) -> None:
     from app.services.ai_call.credit_postpaid import reconcile_postpaid_adjustments
 
-    await require_credit_eligible_for_request(client, tenant_id=tenant_id, owner_id=owner_id)
-    await reconcile_postpaid_adjustments(session, client=client, tenant_id=tenant_id, owner_id=owner_id)
+    await require_credit_eligible_for_request(
+        client, tenant_id=tenant_id, owner_id=owner_id, owner_type=owner_type
+    )
+    await reconcile_postpaid_adjustments(
+        session, client=client, tenant_id=tenant_id, owner_id=owner_id
+    )
     unresolved = await session.scalar(
         select(ReachCreditUsageOutboxModel.status).where(
             ReachCreditUsageOutboxModel.tenant_id == tenant_id,
@@ -285,7 +310,7 @@ async def prepare_outbound_credit_resume(
             "已有通话计费回执待核实，请核实后继续",
             status_code=409,
         )
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     await session.execute(
         update(ReachCreditUsageOutboxModel).where(
             ReachCreditUsageOutboxModel.tenant_id == tenant_id,
@@ -304,6 +329,7 @@ async def enqueue_connected_call_usage(
     attempt_id: int,
     call_id: str,
     duration_ms: int,
+    owner_type: str = CREDIT_OWNER_TYPE,
 ) -> None:
     from app.api.v1.ai_call.model import AiCallRecordModel
 
@@ -314,7 +340,7 @@ async def enqueue_connected_call_usage(
     if record is None or record.ended_at is None:
         return
     billing_state = await _call_billing_state(session, call_id, record=record)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     duration_ms = int(record.duration_ms or 0)
     quantity = Decimal(min(max(0, duration_ms), MAX_TOTAL_CALL_DURATION_SECONDS * 1000)) / Decimal(1000)
     payload_json = _json_body({
@@ -369,7 +395,10 @@ async def enqueue_connected_call_usage(
         "通话收费依据待核实" if not billable else None
     )
     values = {
-        "id": generate_snowflake_id(), "tenant_id": tenant_id, "owner_id": owner_id,
+        "id": generate_snowflake_id(),
+        "tenant_id": tenant_id,
+        "owner_type": (owner_type or CREDIT_OWNER_TYPE).strip().upper(),
+        "owner_id": owner_id,
         "product_code": CREDIT_PRODUCT_CODE, "scenario_code": CREDIT_SCENARIO_CODE,
         "meter_item_code": CREDIT_METER_ITEM_CODE,
         "quantity": (
@@ -479,7 +508,7 @@ class CreditUsageDispatcher:
             await self._task
 
     async def run_once(self) -> bool:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         async with self.session_factory() as session:
             async with session.begin():
                 event = (
@@ -570,7 +599,7 @@ class CreditUsageDispatcher:
                 event_id = event.id
                 payload = {
                     "tenantId": event.tenant_id,
-                    "ownerType": CREDIT_OWNER_TYPE,
+                    "ownerType": (getattr(event, "owner_type", None) or CREDIT_OWNER_TYPE).strip().upper(),
                     "ownerId": event.owner_id,
                     "productCode": event.product_code,
                     "scenarioCode": event.scenario_code,
@@ -579,7 +608,7 @@ class CreditUsageDispatcher:
                     "sourceId": event.source_id,
                     "idempotencyKey": event.idempotency_key,
                     "occurredAt": round(
-                        event.occurred_at.replace(tzinfo=timezone.utc).timestamp() * 1000
+                        event.occurred_at.replace(tzinfo=UTC).timestamp() * 1000
                         if event.occurred_at.tzinfo is None else event.occurred_at.timestamp() * 1000
                     ),
                     "payload": json.loads(event.payload_json or "{}"),
@@ -629,7 +658,7 @@ class CreditUsageDispatcher:
         self, event_id: int, status: str, error: str | None, *, retry: bool,
         admission_json: str | None = None,
     ) -> None:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         async with self.session_factory() as session:
             async with session.begin():
                 event = await session.get(

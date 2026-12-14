@@ -265,17 +265,19 @@ class OutboundExceptionService:
                 )
             return self._batch_out(existing)
 
+        user_active_slot = f"{user_id}:{category}"
         active = await db.scalar(
             select(AiCallOutboundExceptionBatchModel).where(
                 AiCallOutboundExceptionBatchModel.tenant_id == tenant_id,
-                AiCallOutboundExceptionBatchModel.active_slot == category,
+                AiCallOutboundExceptionBatchModel.active_slot.in_((user_active_slot, category)),
+                AiCallOutboundExceptionBatchModel.created_by == user_id,
             )
         )
         if active is not None:
             raise CustomException(
                 msg="该异常类别已有未完成的重新外呼批次",
                 status_code=status.HTTP_409_CONFLICT,
-                data={"activeBatchId": str(active.id)} if active.created_by == user_id else None,
+                data={"activeBatchId": str(active.id)},
             )
 
         cutoff_at = _now()
@@ -314,7 +316,7 @@ class OutboundExceptionService:
             target_count=len(targets),
             idempotency_key=key,
             request_fingerprint=fingerprint,
-            active_slot=category,
+            active_slot=user_active_slot,
             created_by=user_id,
             created_by_name=user_name,
             started_at=cutoff_at,
@@ -351,6 +353,63 @@ class OutboundExceptionService:
     async def resume_batch(
         self, db: AsyncSession, tenant_id: str, batch_id: int, *, user_id: int,
     ) -> ExceptionBatchOut:
+        # 1. 先无锁预读批次与关联原任务计费归属，在持行锁之前完成外部计费准入与核对
+        preview_batch = await db.scalar(
+            select(AiCallOutboundExceptionBatchModel).where(
+                AiCallOutboundExceptionBatchModel.tenant_id == tenant_id,
+                AiCallOutboundExceptionBatchModel.id == batch_id,
+                self._owned_batch_condition(tenant_id, user_id),
+            )
+        )
+        if preview_batch is None:
+            raise CustomException(msg="重新外呼批次不存在", status_code=404)
+        if preview_batch.status in {"RUNNING", "COMPLETED"}:
+            return self._batch_out(preview_batch)
+        if preview_batch.status != "PAUSED":
+            raise CustomException(msg="该批次当前状态不允许继续", status_code=409)
+        preview_tasks = (await db.execute(
+            select(
+                AiCallOutboundTaskModel.created_by,
+                AiCallOutboundTaskModel.billing_owner_type,
+                AiCallOutboundTaskModel.billing_owner_id,
+                AiCallOutboundTaskModel.answer_mode,
+                AiCallOutboundTaskModel.status,
+            ).join(
+                AiCallOutboundTargetModel,
+                (AiCallOutboundTargetModel.tenant_id == AiCallOutboundTaskModel.tenant_id)
+                & (AiCallOutboundTargetModel.task_id == AiCallOutboundTaskModel.id),
+            ).where(
+                AiCallOutboundTaskModel.tenant_id == tenant_id,
+                AiCallOutboundTargetModel.exception_batch_id == batch_id,
+                AiCallOutboundTargetModel.status.in_({"RETRY_WAIT", "DIALING", "IN_CALL"}),
+            ).distinct()
+        )).all()
+        if any(task_status not in {"RUNNING", "COMPLETED"} for _, _, _, _, task_status in preview_tasks):
+            raise CustomException(msg="批次中有原任务已暂停或停止，请先核实原任务状态", status_code=409)
+        if self.credit_metering_client is not None:
+            owners: set[tuple[str, str]] = set()
+            for creator_id, b_type, b_id, mode, _ in preview_tasks:
+                if mode != "linphone":
+                    continue
+                norm_type = (b_type or "USER").strip().upper()
+                norm_id = (
+                    str(b_id).strip()
+                    if b_id and str(b_id).strip()
+                    else (tenant_id if norm_type == "TENANT" else str(creator_id))
+                )
+                owners.add((norm_type, norm_id))
+            if owners and db.in_transaction():
+                await db.rollback()
+            for owner_type, owner_id in sorted(owners):
+                await prepare_outbound_credit_resume(
+                    db,
+                    client=self.credit_metering_client,
+                    tenant_id=tenant_id,
+                    owner_id=owner_id,
+                    owner_type=owner_type,
+                )
+
+        # 2. 短锁复核状态并恢复 RUNNING
         batch = await db.scalar(
             select(AiCallOutboundExceptionBatchModel).where(
                 AiCallOutboundExceptionBatchModel.tenant_id == tenant_id,
@@ -364,29 +423,6 @@ class OutboundExceptionService:
             return self._batch_out(batch)
         if batch.status != "PAUSED":
             raise CustomException(msg="该批次当前状态不允许继续", status_code=409)
-        tasks = (await db.execute(
-            select(
-                AiCallOutboundTaskModel.created_by,
-                AiCallOutboundTaskModel.answer_mode,
-                AiCallOutboundTaskModel.status,
-            ).join(
-                AiCallOutboundTargetModel,
-                (AiCallOutboundTargetModel.tenant_id == AiCallOutboundTaskModel.tenant_id)
-                & (AiCallOutboundTargetModel.task_id == AiCallOutboundTaskModel.id),
-            ).where(
-                AiCallOutboundTaskModel.tenant_id == tenant_id,
-                AiCallOutboundTargetModel.exception_batch_id == batch_id,
-                AiCallOutboundTargetModel.status.in_({"RETRY_WAIT", "DIALING", "IN_CALL"}),
-            ).distinct()
-        )).all()
-        if any(task_status not in {"RUNNING", "COMPLETED"} for _, _, task_status in tasks):
-            raise CustomException(msg="批次中有原任务已暂停或停止，请先核实原任务状态", status_code=409)
-        if self.credit_metering_client is not None:
-            # 一个补呼批次可包含多个原任务，按实际账户分别检查。
-            for owner_id in sorted({str(owner) for owner, mode, _ in tasks if mode == "linphone"}):
-                await prepare_outbound_credit_resume(
-                    db, client=self.credit_metering_client, tenant_id=tenant_id, owner_id=owner_id,
-                )
         batch.status, batch.error_message, batch.updated_at = "RUNNING", None, _now()
         await db.flush()
         return self._batch_out(batch)

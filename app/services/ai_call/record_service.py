@@ -213,6 +213,7 @@ class AiCallRecordService:
         self,
         *,
         tenant_id: str | None = None,
+        created_by: int | None = None,
         call_id: str,
         business_id: str | None,
         room_name: str,
@@ -224,6 +225,7 @@ class AiCallRecordService:
     ) -> AiCallRecordModel:
         return await self.repository.create_record(
             tenant_id=tenant_id,
+            created_by=created_by,
             call_id=call_id,
             business_type=business_type,
             business_id=business_id,
@@ -239,6 +241,8 @@ class AiCallRecordService:
     async def get_active_sip_record_by_callee_hash(
         self,
         callee_phone_number_hash: str,
+        *,
+        tenant_id: str | None = None,
     ) -> AiCallRecordModel | None:
         active_statuses = {
             CallSessionStatus.CREATED.value,
@@ -255,6 +259,7 @@ class AiCallRecordService:
         return await self.repository.get_active_sip_record_by_callee_hash(
             callee_phone_number_hash=callee_phone_number_hash,
             active_statuses=active_statuses,
+            tenant_id=tenant_id,
         )
 
     async def get_execution_config(

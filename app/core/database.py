@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+from lingchen_sdk.sqlalchemy import install_data_scope_listener
 from redis import exceptions
 from redis.asyncio import Redis
 from redis.asyncio.connection import ConnectionPool
@@ -121,6 +122,7 @@ def create_async_engine_and_session(
 
 engine, db_session = create_engine_and_session(settings.DB_URI)
 async_engine, async_db_session = create_async_engine_and_session(settings.ASYNC_DB_URI)
+install_data_scope_listener()
 
 
 async def create_tables() -> None:

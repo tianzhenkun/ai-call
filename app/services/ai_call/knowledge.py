@@ -129,7 +129,8 @@ class KnowledgeSearchService:
             from ai_call_knowledge_version as version
             join ai_call_knowledge_item as item
               on item.id = version.knowledge_item_id and item.tenant_id = version.tenant_id
-            where version.tenant_id = :tenant_id and item.created_by = :user_id
+            where version.tenant_id = :tenant_id
+              and (:tenant_shared or item.created_by = :user_id)
               and version.id = any(:frozen_version_ids) and version.status = 'READY'
               and version.byte_size between 1 and cast(cast(:max_bytes as jsonb) ->> version.extension as bigint)
         ), legacy_parts as materialized (
@@ -185,6 +186,7 @@ class KnowledgeSearchService:
         frozen_version_ids: list[int] | tuple[int, ...],
         query: str,
         limit: int = 5,
+        tenant_shared: bool = False,
     ) -> list[KnowledgeSearchHit]:
         if not tenant_id.strip():
             raise ValueError("tenant_id 不能为空")
@@ -199,13 +201,16 @@ class KnowledgeSearchService:
         if not version_ids:
             return []
 
-        legacy_parts = await _legacy_search_parts(session, tenant_id, user_id, version_ids, query)
+        legacy_parts = await _legacy_search_parts(
+            session, tenant_id, user_id, version_ids, query, tenant_shared=tenant_shared,
+        )
         rows = (
             await session.execute(
                 cls._SEARCH_SQL,
                 {
                     "tenant_id": tenant_id,
                     "user_id": user_id,
+                    "tenant_shared": bool(tenant_shared),
                     "frozen_version_ids": version_ids,
                     "query": query,
                     "result_limit": limit,
@@ -297,6 +302,7 @@ def parse_knowledge_runtime_context(
         scene_name=scene_name,
         positioning=positioning,
         product_choices=tuple(names) if len(names) > 1 and len(named) != 1 else (),
+        tenant_shared=(str(knowledge.get("knowledgeScope") or "").upper() == "TENANT"),
     )
 
 
@@ -436,6 +442,13 @@ class KnowledgeRealtimeSearchService:
                 )
             )
             user_id = _require_knowledge_user(user_id)
+            version_conditions = [
+                AiCallKnowledgeVersionModel.tenant_id == context.tenant_id,
+                AiCallKnowledgeVersionModel.id.in_(context.version_ids),
+                AiCallKnowledgeVersionModel.status == "READY",
+            ]
+            if not context.tenant_shared:
+                version_conditions.append(AiCallKnowledgeItemModel.created_by == user_id)
             versions = list(
                 (
                     await db.scalars(
@@ -449,12 +462,7 @@ class KnowledgeRealtimeSearchService:
                                 == AiCallKnowledgeVersionModel.tenant_id,
                             ),
                         )
-                        .where(
-                            AiCallKnowledgeVersionModel.tenant_id == context.tenant_id,
-                            AiCallKnowledgeItemModel.created_by == user_id,
-                            AiCallKnowledgeVersionModel.id.in_(context.version_ids),
-                            AiCallKnowledgeVersionModel.status == "READY",
-                        )
+                        .where(*version_conditions)
                         .order_by(AiCallKnowledgeVersionModel.id)
                     )
                 ).all()
@@ -467,13 +475,15 @@ class KnowledgeRealtimeSearchService:
                 raise ValueError("任务冻结知识快照与数据库不一致")
             if context.retriever_version == SPOKEN_VERSION:
                 return await search_spoken(db, versions, context, query, topic, focus)
-            return await KnowledgeSearchService.search(
-                db,
-                tenant_id=context.tenant_id,
-                user_id=user_id,
-                frozen_version_ids=context.version_ids,
-                query=query,
-            )
+            search_kwargs: dict[str, Any] = {
+                "tenant_id": context.tenant_id,
+                "user_id": user_id,
+                "frozen_version_ids": context.version_ids,
+                "query": query,
+            }
+            if context.tenant_shared:
+                search_kwargs["tenant_shared"] = True
+            return await KnowledgeSearchService.search(db, **search_kwargs)
 
     async def _record_usage(
         self,
@@ -644,13 +654,18 @@ async def scene_knowledge_items(
     db: AsyncSession, *, tenant_id: str, user_id: int | None, profile_id: int,
     item_ids: list[int] | None = None, expected_item_ids: Collection[int] = (),
     commit: bool = True,
+    tenant_shared: bool = False,
 ) -> list[dict[str, str]]:
     user_id = _require_knowledge_user(user_id)
     await _knowledge_profile(db, tenant_id, profile_id, lock=item_ids is not None)
     item = AiCallKnowledgeItemModel
     binding = AiCallPromptKnowledgeBindingModel
     scene = (binding.tenant_id == tenant_id, binding.prompt_profile_id == profile_id)
-    owned = (item.tenant_id == tenant_id, item.created_by == user_id, item.deleted_at.is_(None))
+    owned = (
+        (item.tenant_id == tenant_id, item.deleted_at.is_(None))
+        if tenant_shared
+        else (item.tenant_id == tenant_id, item.created_by == user_id, item.deleted_at.is_(None))
+    )
     linked = select(binding.knowledge_item_id).where(*scene)
     version = AiCallKnowledgeVersionModel
     public_versions = _public_item_versions()
@@ -671,7 +686,9 @@ async def scene_knowledge_items(
             raise CustomException(msg="场景知识资料已变化，请重新打开选择器", status_code=409)
         added = desired - current
         if added:
-            await load_selected_ready_knowledge_versions(db, tenant_id=tenant_id, user_id=user_id, item_ids=added)
+            await load_selected_ready_knowledge_versions(
+                db, tenant_id=tenant_id, user_id=user_id, item_ids=added, tenant_shared=tenant_shared,
+            )
             now = datetime.now(UTC)
             db.add_all([binding(
                 id=generate_snowflake_id(), tenant_id=tenant_id, prompt_profile_id=profile_id,
@@ -687,30 +704,42 @@ async def scene_knowledge_items(
     return [{"id": str(row.id), "displayName": row.display_name} for row in rows]
 
 
-def _ready_knowledge_versions(tenant_id: str, user_id: int | None):
+def _ready_knowledge_versions(tenant_id: str, user_id: int | None, *, tenant_shared: bool = False):
     item = AiCallKnowledgeItemModel
     version = AiCallKnowledgeVersionModel
+    conditions = [
+        version.tenant_id == tenant_id,
+        version.status == "READY",
+        _public_version(),
+        item.deleted_at.is_(None),
+        item.current_ready_version_id == version.id,
+    ]
+    if not tenant_shared:
+        conditions.append(item.created_by == _require_knowledge_user(user_id))
     return (
         select(version)
         .join(item, and_(item.id == version.knowledge_item_id, item.tenant_id == version.tenant_id))
-        .where(
-            version.tenant_id == tenant_id, version.status == "READY", _public_version(),
-            item.created_by == _require_knowledge_user(user_id), item.deleted_at.is_(None),
-            item.current_ready_version_id == version.id,
-        )
+        .where(*conditions)
         .order_by(version.id)
     )
 
 
 async def load_selected_ready_knowledge_versions(
-    db: AsyncSession, *, tenant_id: str, user_id: int, item_ids: Collection[int],
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    user_id: int,
+    item_ids: Collection[int],
+    tenant_shared: bool = False,
 ) -> list[AiCallKnowledgeVersionModel]:
     desired = set(item_ids)
-    versions = list((await db.scalars(_ready_knowledge_versions(tenant_id, user_id).where(
-        AiCallKnowledgeItemModel.id.in_(desired),
-    ))).all())
+    versions = list((await db.scalars(
+        _ready_knowledge_versions(tenant_id, user_id, tenant_shared=tenant_shared).where(
+            AiCallKnowledgeItemModel.id.in_(desired),
+        )
+    )).all())
     if {version.knowledge_item_id for version in versions} != desired:
-        raise CustomException(msg="选择的资料不可用，请选择自己已就绪的知识资料", status_code=409)
+        raise CustomException(msg="选择的资料不可用，请选择已就绪的知识资料", status_code=409)
     return versions
 
 
@@ -720,10 +749,11 @@ async def load_current_ready_knowledge_versions(
     tenant_id: str,
     user_id: int | None,
     prompt_profile_id: int,
+    tenant_shared: bool = False,
 ) -> list[AiCallKnowledgeVersionModel]:
     binding = AiCallPromptKnowledgeBindingModel
     profile = AiCallPromptProfileModel
-    stmt = _ready_knowledge_versions(tenant_id, user_id).where(
+    stmt = _ready_knowledge_versions(tenant_id, user_id, tenant_shared=tenant_shared).where(
         AiCallKnowledgeItemModel.id.in_(select(binding.knowledge_item_id).where(
             binding.tenant_id == tenant_id, binding.prompt_profile_id == prompt_profile_id,
         )),
@@ -769,7 +799,13 @@ async def read_legacy_word(
 
 
 async def _legacy_search_parts(
-    db: AsyncSession, tenant_id: str, user_id: int, version_ids: list[int], query: str,
+    db: AsyncSession,
+    tenant_id: str,
+    user_id: int,
+    version_ids: list[int],
+    query: str,
+    *,
+    tenant_shared: bool = False,
 ) -> list[dict[str, int | str | None]]:
     version, item, chunk = AiCallKnowledgeVersionModel, AiCallKnowledgeItemModel, AiCallKnowledgeChunkModel
     # 仅在授权的旧版 Word 切片命中时读取原件。混排切片按原件拆出正文，保留冻结的版本和切片 ID。
@@ -778,15 +814,20 @@ async def _legacy_search_parts(
         chunk.content_type.not_in(("DOCX_HEADING", "DOCX_BODY")),
         text("ngram_tsv @@ ai_call_knowledge_ngram_tsquery(:query)"),
     ).distinct().cte("matched_legacy").prefix_with("MATERIALIZED")
+    where_conds = [
+        version.tenant_id == tenant_id,
+        version.extension == "docx",
+        version.status == "READY",
+        _public_version(),
+    ]
+    if not tenant_shared:
+        where_conds.append(item.created_by == user_id)
     rows = await db.execute(
         select(version, chunk)
         .join(matched, matched.c.knowledge_version_id == version.id)
         .join(item, and_(item.tenant_id == version.tenant_id, item.id == version.knowledge_item_id))
         .join(chunk, and_(chunk.tenant_id == version.tenant_id, chunk.knowledge_version_id == version.id))
-        .where(
-            version.tenant_id == tenant_id, item.created_by == user_id, version.extension == "docx",
-            version.status == "READY", _public_version(),
-        )
+        .where(*where_conds)
         .order_by(version.id, chunk.chunk_index, chunk.id),
         {"query": query},
     )
@@ -939,17 +980,26 @@ class KnowledgeProductInfoService:
         user_id: int,
         prompt_profile_id: int | None = None,
         knowledge_item_ids: Collection[int] = (),
+        tenant_shared: bool = False,
     ) -> dict[str, Any]:
         if self.extractor is None:
             raise CustomException(msg="产品信息提取服务未配置", status_code=503)
         if prompt_profile_id is None:
             versions = await load_selected_ready_knowledge_versions(
-                db, tenant_id=tenant_id, user_id=user_id, item_ids=knowledge_item_ids,
+                db,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                item_ids=knowledge_item_ids,
+                tenant_shared=tenant_shared,
             )
         else:
             await _knowledge_profile(db, tenant_id, prompt_profile_id)
             versions = await load_current_ready_knowledge_versions(
-                db, tenant_id=tenant_id, user_id=user_id, prompt_profile_id=prompt_profile_id,
+                db,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                prompt_profile_id=prompt_profile_id,
+                tenant_shared=tenant_shared,
             )
         if not versions:
             raise CustomException(msg="请先关联至少一份已就绪知识", status_code=409)
@@ -2099,6 +2149,7 @@ class KnowledgeService:
         page_size: int,
         content_category: str | None = None,
         carrier_type: str | None = None,
+        tenant_shared: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         tenant_id = tenant_id.strip()
         user_id = _require_knowledge_user(user_id)
@@ -2113,9 +2164,10 @@ class KnowledgeService:
 
         conditions = [
             AiCallKnowledgeItemModel.tenant_id == tenant_id,
-            AiCallKnowledgeItemModel.created_by == user_id,
             AiCallKnowledgeItemModel.deleted_at.is_(None),
         ]
+        if not tenant_shared:
+            conditions.append(AiCallKnowledgeItemModel.created_by == user_id)
         public_versions = _public_item_versions()
         if carrier_type is None:
             conditions.append(public_versions.exists())
@@ -2232,8 +2284,11 @@ class KnowledgeService:
         tenant_id: str,
         user_id: int,
         item_id: int,
+        tenant_shared: bool = False,
     ) -> dict[str, Any]:
-        item = await self._get_item_record(db, tenant_id, user_id, item_id)
+        item = await self._get_item_record(
+            db, tenant_id, user_id, item_id, tenant_shared=tenant_shared,
+        )
         versions = await self._list_version_models(db, tenant_id, item_id)
         bindings = await self._scene_bindings(db, tenant_id, item_id)
         metrics = await item_metrics(db, tenant_id, versions[:1])
@@ -2252,8 +2307,11 @@ class KnowledgeService:
         tenant_id: str,
         user_id: int,
         item_id: int,
+        tenant_shared: bool = False,
     ) -> list[dict[str, Any]]:
-        await self._get_item_record(db, tenant_id, user_id, item_id)
+        await self._get_item_record(
+            db, tenant_id, user_id, item_id, tenant_shared=tenant_shared,
+        )
         return [
             self._version_to_dict(version)
             for version in await self._list_version_models(db, tenant_id, item_id)
@@ -2267,14 +2325,19 @@ class KnowledgeService:
         user_id: int,
         item_id: int,
         changes: dict[str, Any],
+        tenant_shared: bool = False,
     ) -> dict[str, Any]:
         values = _normalize_item_changes(changes)
-        item = await self._get_item_record(db, tenant_id, user_id, item_id, for_update=True)
+        item = await self._get_item_record(
+            db, tenant_id, user_id, item_id, for_update=True, tenant_shared=tenant_shared,
+        )
         for field, value in values.items():
             setattr(item, field, value)
         item.updated_at = datetime.now(UTC)
         await db.commit()
-        return await self.get_item(db, tenant_id=tenant_id, user_id=user_id, item_id=item_id)
+        return await self.get_item(
+            db, tenant_id=tenant_id, user_id=user_id, item_id=item_id, tenant_shared=tenant_shared,
+        )
 
     async def replace_scene_bindings(
         self,
@@ -2284,6 +2347,7 @@ class KnowledgeService:
         item_id: int,
         prompt_profile_ids: list[int],
         user_id: int,
+        tenant_shared: bool = False,
     ) -> list[dict[str, str]]:
         profile_ids = sorted({int(profile_id) for profile_id in prompt_profile_ids})
         if len(profile_ids) > 100 or any(profile_id <= 0 for profile_id in profile_ids):
@@ -2305,7 +2369,9 @@ class KnowledgeService:
         )
         if {profile.id for profile in profiles} != set(profile_ids):
             raise CustomException(msg="提示词配置不存在或无权管理", status_code=400)
-        await self._get_item_record(db, tenant_id, user_id, item_id, for_update=True)
+        await self._get_item_record(
+            db, tenant_id, user_id, item_id, for_update=True, tenant_shared=tenant_shared,
+        )
 
         await db.execute(
             delete(AiCallPromptKnowledgeBindingModel).where(
@@ -2335,8 +2401,11 @@ class KnowledgeService:
         tenant_id: str,
         user_id: int,
         item_id: int,
+        tenant_shared: bool = False,
     ) -> dict[str, Any]:
-        item = await self._get_item_record(db, tenant_id, user_id, item_id, for_update=True)
+        item = await self._get_item_record(
+            db, tenant_id, user_id, item_id, for_update=True, tenant_shared=tenant_shared,
+        )
         now = datetime.now(UTC)
         item.deleted_at = now
         item.updated_at = now
@@ -2357,16 +2426,19 @@ class KnowledgeService:
         item_id: int,
         *,
         for_update: bool = False,
+        tenant_shared: bool = False,
     ) -> AiCallKnowledgeItemModel:
         tenant_id = tenant_id.strip()
         user_id = _require_knowledge_user(user_id)
-        statement = select(AiCallKnowledgeItemModel).where(
+        conditions = [
             AiCallKnowledgeItemModel.id == item_id,
             AiCallKnowledgeItemModel.tenant_id == tenant_id,
-            AiCallKnowledgeItemModel.created_by == user_id,
             AiCallKnowledgeItemModel.deleted_at.is_(None),
             _public_item_versions().exists(),
-        )
+        ]
+        if not tenant_shared:
+            conditions.append(AiCallKnowledgeItemModel.created_by == user_id)
+        statement = select(AiCallKnowledgeItemModel).where(*conditions)
         if for_update:
             statement = statement.with_for_update()
         item = await db.scalar(statement)
@@ -2503,8 +2575,11 @@ class KnowledgeService:
         tenant_id: str,
         user_id: int,
         version_id: int,
+        tenant_shared: bool = False,
     ) -> dict[str, Any]:
-        version = await self._get_version(db, tenant_id, user_id, version_id)
+        version = await self._get_version(
+            db, tenant_id, user_id, version_id, tenant_shared=tenant_shared,
+        )
         return {
             "itemId": str(version.knowledge_item_id),
             "versionId": str(version.id),
@@ -2527,8 +2602,11 @@ class KnowledgeService:
         user_id: int,
         version_id: int,
         range_header: str | None,
+        tenant_shared: bool = False,
     ) -> KnowledgeDownload:
-        version = await self._get_version(db, tenant_id, user_id, version_id)
+        version = await self._get_version(
+            db, tenant_id, user_id, version_id, tenant_shared=tenant_shared,
+        )
         if version.status == "UPLOADING":
             raise CustomException(msg="文件仍在上传中", status_code=409)
         try:
@@ -2568,9 +2646,10 @@ class KnowledgeService:
         tenant_id: str,
         user_id: int,
         version_id: int,
+        tenant_shared: bool = False,
     ) -> dict[str, Any]:
         version = await self._get_version(
-            db, tenant_id, user_id, version_id, for_update=True,
+            db, tenant_id, user_id, version_id, for_update=True, tenant_shared=tenant_shared,
         )
         if version.status != "FAILED" or not _version_retryable(version):
             raise CustomException(msg="当前失败不可重试，请上传新版本", status_code=409)
@@ -2590,7 +2669,7 @@ class KnowledgeService:
         version.failure_retryable = False
         await db.commit()
         return await self.get_processing(
-            db, tenant_id=tenant_id, user_id=user_id, version_id=version_id,
+            db, tenant_id=tenant_id, user_id=user_id, version_id=version_id, tenant_shared=tenant_shared,
         )
 
     @staticmethod
@@ -2601,8 +2680,17 @@ class KnowledgeService:
         version_id: int,
         *,
         for_update: bool = False,
+        tenant_shared: bool = False,
     ) -> AiCallKnowledgeVersionModel:
         user_id = _require_knowledge_user(user_id)
+        conditions = [
+            AiCallKnowledgeVersionModel.id == version_id,
+            AiCallKnowledgeVersionModel.tenant_id == tenant_id,
+            _public_version(),
+            AiCallKnowledgeItemModel.deleted_at.is_(None),
+        ]
+        if not tenant_shared:
+            conditions.append(AiCallKnowledgeItemModel.created_by == user_id)
         statement = (
             select(AiCallKnowledgeVersionModel).join(
                 AiCallKnowledgeItemModel,
@@ -2610,13 +2698,7 @@ class KnowledgeService:
                     AiCallKnowledgeItemModel.id == AiCallKnowledgeVersionModel.knowledge_item_id,
                     AiCallKnowledgeItemModel.tenant_id == AiCallKnowledgeVersionModel.tenant_id,
                 ),
-            ).where(
-                AiCallKnowledgeVersionModel.id == version_id,
-                AiCallKnowledgeVersionModel.tenant_id == tenant_id,
-                AiCallKnowledgeItemModel.created_by == user_id,
-                _public_version(),
-                AiCallKnowledgeItemModel.deleted_at.is_(None),
-            )
+            ).where(*conditions)
         )
         if for_update:
             statement = statement.with_for_update()

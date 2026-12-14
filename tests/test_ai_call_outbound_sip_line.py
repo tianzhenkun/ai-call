@@ -23,7 +23,7 @@ from app.api.v1.system.auth.schema import AuthSchema
 from app.api.v1.system.user.model import UserModel
 from app.config.setting import Settings
 from app.core.base_model import MappedBase
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, get_current_user_no_tx
 from app.core.exceptions import CustomException, handle_exception
 
 
@@ -85,21 +85,29 @@ class FailingPreflightChecker:
         raise RuntimeError("LiveKit unavailable")
 
 
-def _auth(db, tenant_id: str) -> AuthSchema:
+def _auth(db, tenant_id: str, *, is_platform_operator: bool = True) -> AuthSchema:
     return AuthSchema(
         db=db,
         user=UserModel(
-            user_id=20,
+            user_id=1 if is_platform_operator else 20,
             tenant_id=tenant_id,
             user_name="operator",
             nick_name="运营",
-            user_type="sys_user",
+            user_type="admin" if is_platform_operator else "sys_user",
         ),
+        platform_tenant_id="000000" if is_platform_operator else tenant_id,
+        tenant_admin_level="OWNER" if is_platform_operator else "NONE",
         check_data_scope=False,
     )
 
 
-def _client(database, service: SipLineService, tenant_id: str) -> TestClient:
+def _client(
+    database,
+    service: SipLineService,
+    tenant_id: str,
+    *,
+    is_platform_operator: bool = True,
+) -> TestClient:
     app = FastAPI()
     handle_exception(app)
     app.include_router(AiCallRouter)
@@ -107,9 +115,14 @@ def _client(database, service: SipLineService, tenant_id: str) -> TestClient:
     async def auth_override():
         async with database() as session:
             async with session.begin():
-                yield _auth(session, tenant_id)
+                yield _auth(session, tenant_id, is_platform_operator=is_platform_operator)
+
+    async def auth_no_tx_override():
+        async with database() as session:
+            yield _auth(session, tenant_id, is_platform_operator=is_platform_operator)
 
     app.dependency_overrides[get_current_user] = auth_override
+    app.dependency_overrides[get_current_user_no_tx] = auth_no_tx_override
     app.dependency_overrides[get_sip_line_service] = lambda: service
     return TestClient(app)
 

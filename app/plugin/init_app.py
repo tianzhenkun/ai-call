@@ -82,6 +82,12 @@ def validate_reach_api_runtime_contract(config=None) -> None:
     if bool(platform_tenant_id) != bool(legacy_data_tenant_id):
         errors.append("AI_CALL_PLATFORM_TENANT_ID与AI_CALL_LEGACY_DATA_TENANT_ID必须同时配置")
     if config.ENVIRONMENT == EnvironmentEnum.PROD:
+        from lingchen_sdk.auth import assert_non_default_data_view_secret
+
+        assert_non_default_data_view_secret(
+            config.LINGCHEN_INTERNAL_DATA_VIEW_SECRET or None,
+            env="prod",
+        )
         if not config.JWT_ENABLE:
             errors.append("生产Reach API必须启用平台JWT校验")
         if not config.NACOS_ENABLE:
@@ -1187,12 +1193,14 @@ def register_routers(app: FastAPI) -> None:
     - None
     """
     from app.api.v1.ai_call import AiCallRouter
+    from app.api.v1.ai_call.internal_transfer import InternalTransferRouter
 
     app.include_router(AiCallRouter)
+    app.include_router(InternalTransferRouter)
     from app.api.v1.reach_email.controller import EmailRouter
 
     app.include_router(EmailRouter)
-    if settings.AI_CALL_STANDALONE_ENABLE:
+    if settings.AI_CALL_STANDALONE_ENABLE or not settings.AI_CALL_LEGACY_SYSTEM_ROUTES_ENABLED:
         return
 
     from app.api.v1.system import system_router

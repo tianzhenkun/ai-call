@@ -307,16 +307,18 @@ async def apply_exception_terminal_projection(
                 )
                 .with_for_update()
             )
+            user_slot = f"{batch.created_by}:{batch.category}"
             active_batch = await db.scalar(
                 select(AiCallOutboundExceptionBatchModel.id).where(
                     AiCallOutboundExceptionBatchModel.tenant_id == batch.tenant_id,
-                    AiCallOutboundExceptionBatchModel.active_slot == batch.category,
+                    AiCallOutboundExceptionBatchModel.active_slot.in_((user_slot, batch.category)),
+                    AiCallOutboundExceptionBatchModel.created_by == batch.created_by,
                     AiCallOutboundExceptionBatchModel.id != batch.id,
                 )
             )
             if active_batch is None:
                 batch.status = "RUNNING"
-                batch.active_slot = batch.category
+                batch.active_slot = user_slot
                 batch.ended_at = None
                 batch.updated_at = now
             else:

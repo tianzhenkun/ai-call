@@ -264,10 +264,16 @@ class OutboundAttemptReconciler:
                     and attempt.dialer_type not in {None, "mock"}
                     and record is not None
                 ):
+                    owner_type = (getattr(task, "billing_owner_type", None) or "USER").strip().upper()
+                    owner_id = (
+                        str(getattr(task, "billing_owner_id", None) or "").strip()
+                        or (task.tenant_id if owner_type == "TENANT" else str(task.created_by))
+                    )
                     await enqueue_connected_call_usage(
                         self._session,
                         tenant_id=task.tenant_id,
-                        owner_id=str(task.created_by),
+                        owner_type=owner_type,
+                        owner_id=owner_id,
                         attempt_id=attempt.id,
                         call_id=attempt.call_id,
                         duration_ms=max(0, int(record.duration_ms or 0)),

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -14,6 +15,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1.ai_call.model import AiCallRecordModel
+from app.config.setting import settings
+from app.core.entitlement import get_reach_entitlement_gate
 from app.core.logger import log
 from app.services.ai_call.credit_metering import (
     CREDIT_SCENARIO_CODE,
@@ -58,7 +61,7 @@ from .sip_line_schema import SipLineSnapshot
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +80,7 @@ class OutboundDialRequest:
     line: SipLineSnapshot | None = None
     answer_mode: Literal["linphone", "web"] = "linphone"
     model: str | None = None
+    created_by: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,25 +210,75 @@ class OutboundTaskExecutor:
             return self.web_dialer
         return self.dialer
 
-    async def run_once(self) -> int:
+    @staticmethod
+    def _interleave_by_tenant(task_keys: list[TaskKey]) -> list[TaskKey]:
+        """按租户轮转交错排列任务，避免单一大租户霸占全部并发槽。"""
+        if len(task_keys) <= 1:
+            return task_keys
+        buckets: dict[str, deque[TaskKey]] = defaultdict(deque)
+        order: list[str] = []
+        for tk in task_keys:
+            if tk.tenant_id not in buckets:
+                order.append(tk.tenant_id)
+            buckets[tk.tenant_id].append(tk)
+        interleaved: list[TaskKey] = []
+        while order:
+            next_order: list[str] = []
+            for tid in order:
+                interleaved.append(buckets[tid].popleft())
+                if buckets[tid]:
+                    next_order.append(tid)
+            order = next_order
+        return interleaved
+
+    @staticmethod
+    def _task_billing_owner(task: AiCallOutboundTaskModel) -> tuple[str, str]:
+        owner_type = (getattr(task, "billing_owner_type", None) or "USER").strip().upper()
+        if owner_type not in {"USER", "TENANT"}:
+            owner_type = "USER"
+        owner_id = (
+            str(getattr(task, "billing_owner_id", None) or "").strip()
+            or (task.tenant_id if owner_type == "TENANT" else str(task.created_by))
+        )
+        return owner_type, owner_id
+
+    async def run_once(
+        self,
+        *,
+        on_claimed: Callable[[ClaimedAttempt], Awaitable[None]] | None = None,
+        can_claim: Callable[[], bool] | None = None,
+    ) -> int:
         now = self.now_provider()
         await self._recover_stale_attempts(now)
         await self._reconcile_transitional_tasks(now)
         await self._claim_due_tasks(now)
-        task_keys = await self._list_running_task_keys(now)
+        task_keys = self._interleave_by_tenant(await self._list_running_task_keys(now))
         processed = 0
         for task_key in task_keys:
+            if can_claim is not None and not can_claim():
+                break
             for _ in range(self.target_batch_size):
+                if can_claim is not None and not can_claim():
+                    break
                 claimed = await self._claim_target(task_key, self.now_provider())
                 if claimed is None:
                     await self._refresh_task_counters(task_key, self.now_provider())
                     break
                 if self.owner_runtime_start is None:
-                    await self.execute_claimed(claimed)
+                    if on_claimed is not None:
+                        await on_claimed(claimed)
+                    else:
+                        await self.execute_claimed(claimed)
                 processed += 1
-        exception_task_keys = await self._list_exception_task_keys(now)
+        exception_task_keys = self._interleave_by_tenant(
+            await self._list_exception_task_keys(now)
+        )
         for task_key in exception_task_keys:
+            if can_claim is not None and not can_claim():
+                break
             for _ in range(self.target_batch_size):
+                if can_claim is not None and not can_claim():
+                    break
                 claimed = await self._claim_target(
                     task_key,
                     self.now_provider(),
@@ -233,7 +287,10 @@ class OutboundTaskExecutor:
                 if claimed is None:
                     break
                 if self.owner_runtime_start is None:
-                    await self.execute_claimed(claimed)
+                    if on_claimed is not None:
+                        await on_claimed(claimed)
+                    else:
+                        await self.execute_claimed(claimed)
                 processed += 1
         return processed
 
@@ -324,6 +381,7 @@ class OutboundTaskExecutor:
                 line=self._task_line_snapshot(task),
                 answer_mode=task.answer_mode,
                 model=self._task_model(task),
+                created_by=task.created_by,
             )
             call_id = uuid4().hex
             db.add(
@@ -534,14 +592,14 @@ class OutboundTaskExecutor:
                         and record.entry_type == "sip_outbound"
                         and record.total_call_deadline_at is not None
                         and record.total_call_deadline_at.replace(
-                            tzinfo=record.total_call_deadline_at.tzinfo or timezone.utc
+                            tzinfo=record.total_call_deadline_at.tzinfo or UTC
                         ) <= now
                     ):
                         result = DialResult(
                             call_result="connected" if record.answered_at is not None and media_connected else "call_failed",
                             duration_ms=(
                                 max(0, int((now - record.answered_at.replace(
-                                    tzinfo=record.answered_at.tzinfo or timezone.utc
+                                    tzinfo=record.answered_at.tzinfo or UTC
                                 )).total_seconds() * 1000))
                                 if record.answered_at is not None else 0
                             ),
@@ -693,9 +751,9 @@ class OutboundTaskExecutor:
 
     def _schedule_comparison_now(self, now: datetime) -> datetime:
         """兼容现有 API 将业务本地时间字符串按 UTC 标签持久化的契约。"""
-        aware_now = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        aware_now = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
         business_now = aware_now.astimezone(self.business_timezone)
-        return business_now.replace(tzinfo=timezone.utc)
+        return business_now.replace(tzinfo=UTC)
 
     async def _list_running_task_keys(self, now: datetime) -> list[TaskKey]:
         async with self.session_factory() as db:
@@ -854,6 +912,42 @@ class OutboundTaskExecutor:
         *,
         exception_batch: bool = False,
     ) -> ClaimedAttempt | None:
+        # 1. 锁外订阅准入检查（fail_closed=True，订阅不可用/宽限期/到期时直接跳过，不消费名单）
+        if not await get_reach_entitlement_gate().ais_active(task_key.tenant_id, "reach"):
+            log.warning(
+                "AI Call 租户 Reach 订阅非 ACTIVE，跳过外呼认领: tenantId={}, taskId={}",
+                task_key.tenant_id,
+                task_key.task_id,
+            )
+            return None
+
+        # 2. 锁外无事务预读任务计费归属并调用外部 /eligibility，严禁持 FOR UPDATE 行锁发起外部 HTTP
+        preflight_block_reason: str | None = None
+        if self.credit_metering_client is not None:
+            async with self.session_factory() as lookup_db:
+                preview_task = await lookup_db.scalar(
+                    select(AiCallOutboundTaskModel).where(
+                        AiCallOutboundTaskModel.tenant_id == task_key.tenant_id,
+                        AiCallOutboundTaskModel.id == task_key.task_id,
+                    )
+                )
+            if (
+                preview_task is not None
+                and preview_task.answer_mode == "linphone"
+                and (self.dialer.dialer_type == "sip" or self.owner_runtime_start is not None)
+                and preview_task.status in ({"RUNNING", "COMPLETED"} if exception_batch else {"RUNNING"})
+                and self._within_call_window(preview_task, now)
+            ):
+                p_owner_type, p_owner_id = self._task_billing_owner(preview_task)
+                try:
+                    await self.credit_metering_client.require_eligible(
+                        tenant_id=preview_task.tenant_id,
+                        owner_id=p_owner_id,
+                        owner_type=p_owner_type,
+                    )
+                except CreditAdmissionDenied as exc:
+                    preflight_block_reason = str(exc)
+
         async with self.session_factory() as db:
             task = await db.scalar(
                 select(AiCallOutboundTaskModel)
@@ -913,8 +1007,11 @@ class OutboundTaskExecutor:
                 current_line = await db.scalar(
                     select(AiCallSipLineModel)
                     .where(
-                        AiCallSipLineModel.tenant_id == task.tenant_id,
                         AiCallSipLineModel.id == int(line.line_id),
+                        or_(
+                            AiCallSipLineModel.tenant_id == task.tenant_id,
+                            AiCallSipLineModel.trunk_scope == "PLATFORM_SHARED",
+                        ),
                         AiCallSipLineModel.enabled.is_(True),
                         AiCallSipLineModel.deleted.is_(False),
                     )
@@ -927,32 +1024,42 @@ class OutboundTaskExecutor:
                     task.updated_at = now
                     await db.commit()
                     return None
-                # 等待线路的号码留在待拨列表，不提前创建有启动期限的命令。
-                # 尚未分配线路的尝试和清理中的线路都占位，同一通只计一次。
+                # 平台共享线路按物理全局并发上限控流，独享线路按租户并发上限控流
+                is_shared_line = getattr(current_line, "trunk_scope", None) == "PLATFORM_SHARED"
+                attempt_conds = [
+                    AiCallOutboundAttemptModel.line_id == current_line.id,
+                    AiCallOutboundAttemptModel.status.in_({
+                        "QUEUED", "STARTING", "DIALING", "IN_CALL",
+                    }),
+                ]
+                res_conds = [
+                    AiCallSipLineReservationModel.line_id == current_line.id,
+                    AiCallSipLineReservationModel.status.in_({
+                        "RESERVED", "ACTIVE", "RECONCILE_REQUIRED",
+                    }),
+                ]
+                if not is_shared_line:
+                    attempt_conds.insert(0, AiCallOutboundAttemptModel.tenant_id == task.tenant_id)
+                    res_conds.insert(0, AiCallSipLineReservationModel.tenant_id == task.tenant_id)
                 active_line_calls = (
-                    select(AiCallOutboundAttemptModel.call_id).where(
-                        AiCallOutboundAttemptModel.tenant_id == task.tenant_id,
-                        AiCallOutboundAttemptModel.line_id == current_line.id,
-                        AiCallOutboundAttemptModel.status.in_({
-                            "QUEUED", "STARTING", "DIALING", "IN_CALL",
-                        }),
-                    )
+                    select(AiCallOutboundAttemptModel.call_id)
+                    .where(*attempt_conds)
                     .union(
-                        select(AiCallSipLineReservationModel.call_id).where(
-                            AiCallSipLineReservationModel.tenant_id == task.tenant_id,
-                            AiCallSipLineReservationModel.line_id == current_line.id,
-                            AiCallSipLineReservationModel.status.in_({
-                                "RESERVED", "ACTIVE", "RECONCILE_REQUIRED",
-                            }),
-                        )
+                        select(AiCallSipLineReservationModel.call_id).where(*res_conds)
                     )
                     .subquery()
                 )
                 active_line_attempts = await db.scalar(
                     select(func.count()).select_from(active_line_calls)
                 )
-                line_has_capacity = active_line_attempts < current_line.max_concurrency
+                effective_limit = (
+                    current_line.global_max_concurrency
+                    if is_shared_line and getattr(current_line, "global_max_concurrency", None) is not None
+                    else current_line.max_concurrency
+                )
+                line_has_capacity = active_line_attempts < effective_limit
             # 先读取线路占用，再核对上一通费用，避免检查后线路才释放的窗口。
+            billing_owner_type, billing_owner_id = self._task_billing_owner(task)
             if is_formal_phone_call and self.credit_metering_client is not None:
                 unsettled_usage = (await db.execute(
                     select(
@@ -961,7 +1068,7 @@ class OutboundTaskExecutor:
                         ReachCreditUsageOutboxModel.last_error,
                     ).where(
                         ReachCreditUsageOutboxModel.tenant_id == task.tenant_id,
-                        ReachCreditUsageOutboxModel.owner_id == str(task.created_by),
+                        ReachCreditUsageOutboxModel.owner_id == billing_owner_id,
                         ReachCreditUsageOutboxModel.scenario_code == CREDIT_SCENARIO_CODE,
                         or_(
                             ReachCreditUsageOutboxModel.status.in_({"pending", "sending", "failed", "adjustment", "blocked"}),
@@ -992,14 +1099,7 @@ class OutboundTaskExecutor:
                     task.updated_at = now
                     await db.commit()
                     return None
-                block_reason = "已有通话费用待处理，请核实后继续" if unsettled_usage is not None else None
-                if block_reason is None:
-                    try:
-                        await self.credit_metering_client.require_eligible(
-                            tenant_id=task.tenant_id, owner_id=str(task.created_by),
-                        )
-                    except CreditAdmissionDenied as exc:
-                        block_reason = str(exc)
+                block_reason = "已有通话费用待处理，请核实后继续" if unsettled_usage is not None else preflight_block_reason
                 if block_reason is not None:
                     if batch is not None:
                         batch.status, batch.error_message, batch.updated_at = "PAUSED", block_reason, now
@@ -1144,6 +1244,7 @@ class OutboundTaskExecutor:
                     line=line,
                     answer_mode=task.answer_mode,
                     model=self._task_model(task),
+                    created_by=task.created_by,
                 )
                 if self.owner_runtime_start is not None:
                     call_id = await self.owner_runtime_start.create(
@@ -1156,8 +1257,13 @@ class OutboundTaskExecutor:
                             AiCallOutboundAttemptModel.call_id == call_id,
                         ))
                         prepare_call_admission(
-                            db, tenant_id=task.tenant_id, owner_id=str(task.created_by),
-                            attempt_id=attempt_id, call_id=call_id, now=now,
+                            db,
+                            tenant_id=task.tenant_id,
+                            owner_type=billing_owner_type,
+                            owner_id=billing_owner_id,
+                            attempt_id=attempt_id,
+                            call_id=call_id,
+                            now=now,
                         )
                     await db.commit()
                     return ClaimedAttempt(request=request, call_id=call_id)
@@ -1188,11 +1294,16 @@ class OutboundTaskExecutor:
                     )
                 )
                 if not dialer.manages_call_record:
-                    db.add(self._mock_record(request, call_id, now))
+                    db.add(self._mock_record(request, call_id, now, created_by=task.created_by))
                 if is_formal_phone_call and self.credit_metering_client is not None:
                     prepare_call_admission(
-                        db, tenant_id=task.tenant_id, owner_id=str(task.created_by),
-                        attempt_id=attempt_id, call_id=call_id, now=now,
+                        db,
+                        tenant_id=task.tenant_id,
+                        owner_type=billing_owner_type,
+                        owner_id=billing_owner_id,
+                        attempt_id=attempt_id,
+                        call_id=call_id,
+                        now=now,
                     )
                 await db.commit()
                 return ClaimedAttempt(request=request, call_id=call_id)
@@ -1204,9 +1315,13 @@ class OutboundTaskExecutor:
         request: OutboundDialRequest,
         call_id: str,
         now: datetime,
+        *,
+        created_by: int | None = None,
     ) -> AiCallRecordModel:
         return AiCallRecordModel(
             id=generate_snowflake_id(),
+            tenant_id=request.tenant_id,
+            created_by=created_by,
             call_id=call_id,
             follow_up_id=None,
             business_type="outbound_task",
@@ -1399,10 +1514,12 @@ class OutboundTaskExecutor:
                 and attempt.test_scenario is None
                 and attempt.dialer_type == "sip"
             ):
+                billing_owner_type, billing_owner_id = self._task_billing_owner(task)
                 await enqueue_connected_call_usage(
                     db,
                     tenant_id=task.tenant_id,
-                    owner_id=str(task.created_by),
+                    owner_type=billing_owner_type,
+                    owner_id=billing_owner_id,
                     attempt_id=attempt.id,
                     call_id=call_id,
                     duration_ms=max(0, result.duration_ms),
@@ -1530,7 +1647,7 @@ class OutboundTaskExecutor:
             return now + timedelta(minutes=5)
         if not isinstance(windows, list) or not windows:
             return now + timedelta(minutes=5)
-        aware_now = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        aware_now = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
         business_now = aware_now.astimezone(self.business_timezone)
         candidates: list[datetime] = []
         for window in windows:
@@ -1551,7 +1668,7 @@ class OutboundTaskExecutor:
                 continue
             if candidate <= business_now:
                 candidate += timedelta(days=1)
-            candidates.append(candidate.astimezone(timezone.utc))
+            candidates.append(candidate.astimezone(UTC))
         return min(candidates) if candidates else now + timedelta(minutes=5)
 
 
@@ -1566,6 +1683,9 @@ class OutboundTaskWorker:
         self.poll_interval_seconds = max(0.05, poll_interval_seconds)
         self._task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
+        self._max_concurrency = max(1, int(settings.AI_CALL_WORKER_MAX_CONCURRENCY or 8))
+        self._semaphore = asyncio.Semaphore(self._max_concurrency)
+        self._inflight: set[asyncio.Task[None]] = set()
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -1577,15 +1697,49 @@ class OutboundTaskWorker:
         self._stopping.set()
         task = self._task
         self._task = None
-        if task is None:
-            return
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self._inflight:
+            for call_task in list(self._inflight):
+                call_task.cancel()
+            await asyncio.gather(*list(self._inflight), return_exceptions=True)
+            self._inflight.clear()
+
+    async def _dispatch_claimed_async(self, claimed: ClaimedAttempt) -> None:
+        """在 legacy_local 模式下以受控并发执行单通外呼，彻底消除跨租户串行阻塞。"""
+        await self._semaphore.acquire()
+
+        async def _runner() -> None:
+            try:
+                await self.executor.execute_claimed(claimed)
+            except Exception:
+                log.exception(
+                    "AI Call 异步外呼执行失败: tenantId={}, taskId={}, callId={}",
+                    claimed.request.tenant_id,
+                    claimed.request.task_id,
+                    claimed.call_id,
+                )
+            finally:
+                self._semaphore.release()
+
+        call_task = asyncio.create_task(_runner())
+        self._inflight.add(call_task)
+        call_task.add_done_callback(self._inflight.discard)
 
     async def _run(self) -> None:
         while not self._stopping.is_set():
             try:
-                await self.executor.run_once()
+                if (
+                    isinstance(self.executor, OutboundTaskExecutor)
+                    and self.executor.owner_runtime_start is None
+                ):
+                    await self.executor.run_once(
+                        on_claimed=self._dispatch_claimed_async,
+                        can_claim=lambda: not self._semaphore.locked(),
+                    )
+                else:
+                    await self.executor.run_once()
             except Exception:
                 log.exception("AI Call 通用外呼执行器轮询失败")
             try:

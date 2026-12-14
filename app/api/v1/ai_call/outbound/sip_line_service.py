@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Protocol
 
 from fastapi import status
@@ -28,7 +28,7 @@ DEFAULT_MARKER = "OUTBOUND"
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class SipLinePreflightChecker(Protocol):
@@ -97,7 +97,58 @@ class SipLineService:
                 .limit(page_size)
             )
         ).all()
-        return [self.line_out(row) for row in rows], total
+        if total > 0:
+            return [self.line_out(row, readonly=False) for row in rows], total
+        # 当前租户无自有线路时，回落展示平台共享池可用线路（只读）
+        shared_conditions = [
+            AiCallSipLineModel.trunk_scope == "PLATFORM_SHARED",
+            AiCallSipLineModel.deleted.is_(False),
+            AiCallSipLineModel.enabled.is_(True),
+        ]
+        shared_total = int(
+            await db.scalar(select(func.count(AiCallSipLineModel.id)).where(*shared_conditions))
+            or 0
+        )
+        shared_rows = (
+            await db.scalars(
+                select(AiCallSipLineModel)
+                .where(*shared_conditions)
+                .order_by(AiCallSipLineModel.updated_at.desc(), AiCallSipLineModel.id)
+                .offset((page_num - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+        return [self.line_out(row, readonly=True) for row in shared_rows], shared_total
+
+    async def get_accessible_line(
+        self,
+        db: AsyncSession,
+        tenant_id: str,
+        line_id: int,
+    ) -> tuple[AiCallSipLineModel, bool]:
+        line = await db.scalar(
+            select(AiCallSipLineModel).where(
+                AiCallSipLineModel.tenant_id == tenant_id,
+                AiCallSipLineModel.id == line_id,
+                AiCallSipLineModel.deleted.is_(False),
+            )
+        )
+        if line is not None:
+            return line, False
+        shared = await db.scalar(
+            select(AiCallSipLineModel).where(
+                AiCallSipLineModel.id == line_id,
+                AiCallSipLineModel.trunk_scope == "PLATFORM_SHARED",
+                AiCallSipLineModel.deleted.is_(False),
+                AiCallSipLineModel.enabled.is_(True),
+            )
+        )
+        if shared is not None:
+            return shared, True
+        raise CustomException(
+            msg="SIP 外呼线路不存在",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
 
     async def get_line(
         self,
@@ -137,6 +188,9 @@ class SipLineService:
                 msg="线路编码已存在",
                 status_code=status.HTTP_409_CONFLICT,
             )
+        await self._ensure_no_cross_tenant_trunk_conflict(
+            db, tenant_id=tenant_id, trunk_id=request.trunk_id, caller_number=request.caller_number
+        )
         now = _now()
         line = AiCallSipLineModel(
             id=generate_snowflake_id(),
@@ -173,6 +227,13 @@ class SipLineService:
             )
         if line.default_marker == DEFAULT_MARKER and not request.enabled:
             self._ensure_not_default(line)
+        await self._ensure_no_cross_tenant_trunk_conflict(
+            db,
+            tenant_id=tenant_id,
+            trunk_id=request.trunk_id,
+            caller_number=request.caller_number,
+            exclude_line_id=line.id,
+        )
         for field, value in request.model_dump().items():
             setattr(line, field, value)
         line.health_status = "UNKNOWN"
@@ -280,6 +341,19 @@ class SipLineService:
             )
         )
         if line is None:
+            # 租户尚未配置独享线路时，自动回落到平台共享池默认外呼线路
+            line = await db.scalar(
+                select(AiCallSipLineModel)
+                .where(
+                    AiCallSipLineModel.trunk_scope == "PLATFORM_SHARED",
+                    AiCallSipLineModel.default_marker == DEFAULT_MARKER,
+                    AiCallSipLineModel.deleted.is_(False),
+                    AiCallSipLineModel.enabled.is_(True),
+                )
+                .order_by(AiCallSipLineModel.updated_at.desc(), AiCallSipLineModel.id)
+                .limit(1)
+            )
+        if line is None:
             raise CustomException(
                 msg="当前租户没有可用的默认外呼线路",
                 status_code=status.HTTP_409_CONFLICT,
@@ -302,26 +376,35 @@ class SipLineService:
         tenant_id: str,
         user_id: int,
         line_id: int,
+        *,
+        release_read_tx: bool = False,
     ) -> SipLineHealthOut:
         line = await self.get_line(db, tenant_id, line_id)
         checked_at = _now()
         config = self.to_sip_config(line)
         preflight = validate_sip_outbound_line_config(config)
         if not preflight.ok:
-            line.health_status = "MISCONFIGURED"
-            line.health_message = preflight.message or "SIP 线路配置不完整"
+            health_status = "MISCONFIGURED"
+            health_message = preflight.message or "SIP 线路配置不完整"
         else:
+            # HTTP 路由入口传入 release_read_tx=True，在外部 LiveKit HTTP 探测前释放只读隐式事务
+            if release_read_tx and db.in_transaction():
+                await db.rollback()
             try:
                 await self.preflight_checker.check(config)
             except Exception as exc:
-                line.health_status = "UNAVAILABLE"
-                line.health_message = self._safe_health_message(exc)
+                health_status = "UNAVAILABLE"
+                health_message = self._safe_health_message(exc)
             else:
-                line.health_status = "AVAILABLE"
-                line.health_message = (
+                health_status = "AVAILABLE"
+                health_message = (
                     "基础配置有效，LiveKit API 可连接；"
                     "未验证运营商 SIP trunk、号码路由、振铃、媒体或真实通话"
                 )
+        if release_read_tx:
+            line = await self.get_line(db, tenant_id, line_id)
+        line.health_status = health_status
+        line.health_message = health_message
         line.last_checked_at = checked_at
         line.updated_by = user_id
         line.updated_at = checked_at
@@ -358,7 +441,7 @@ class SipLineService:
             sort_keys=True,
         )
 
-    def line_out(self, line: AiCallSipLineModel) -> SipLineOut:
+    def line_out(self, line: AiCallSipLineModel, *, readonly: bool = False) -> SipLineOut:
         return SipLineOut(
             **self.snapshot(line).model_dump(),
             description=line.description,
@@ -370,9 +453,38 @@ class SipLineService:
             health_status=line.health_status,
             health_message=line.health_message,
             last_checked_at=line.last_checked_at,
+            managed_by=getattr(line, "managed_by", "PLATFORM") or "PLATFORM",
+            trunk_scope=getattr(line, "trunk_scope", "TENANT_DEDICATED") or "TENANT_DEDICATED",
+            global_max_concurrency=getattr(line, "global_max_concurrency", None),
+            readonly=readonly,
             created_at=line.created_at,
             updated_at=line.updated_at,
         )
+
+    async def _ensure_no_cross_tenant_trunk_conflict(
+        self,
+        db: AsyncSession,
+        *,
+        tenant_id: str,
+        trunk_id: str | None,
+        caller_number: str | None,
+        exclude_line_id: int | None = None,
+    ) -> None:
+        _ = caller_number
+        if trunk_id:
+            stmt = select(AiCallSipLineModel.id).where(
+                AiCallSipLineModel.tenant_id != tenant_id,
+                AiCallSipLineModel.trunk_id == trunk_id,
+                AiCallSipLineModel.trunk_scope != "PLATFORM_SHARED",
+                AiCallSipLineModel.deleted.is_(False),
+            )
+            if exclude_line_id is not None:
+                stmt = stmt.where(AiCallSipLineModel.id != exclude_line_id)
+            if await db.scalar(stmt.limit(1)) is not None:
+                raise CustomException(
+                    msg="该 SIP Trunk 已被其他租户独享占用",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
 
     def to_sip_config(
         self,

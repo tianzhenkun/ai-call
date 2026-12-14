@@ -246,6 +246,7 @@ class AiCallQualityScoringService:
         tenant_id: str,
         call_id: str,
         model_version: str = DEFAULT_QUALITY_SCORE_MODEL_VERSION,
+        commit_between_steps: bool = False,
     ) -> AiCallQualityScoreModel:
         score = await self.repository.ensure_quality_score(
             tenant_id=tenant_id,
@@ -287,6 +288,8 @@ class AiCallQualityScoringService:
                 .order_by(AiCallEventModel.id)
             )).all())
             snapshot["metadata"]["handoff_evidence"] = _handoff_evidence(snapshot, events)
+            if commit_between_steps:
+                await self.repository.db.commit()
             result = await self.scorer.score(transcript_snapshot=snapshot)
             reason = _validate_handoff_result(
                 result, snapshot["metadata"]["handoff_evidence"], snapshot,
@@ -465,6 +468,7 @@ class AiCallQualityScoringWorker:
                 tenant_id=tenant_id,
                 call_id=call_id,
                 model_version=self.model_version,
+                commit_between_steps=True,
             )
             if result.status == QUALITY_SCORE_STATUS_FAILED:
                 self._schedule_retry(call_id)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +28,18 @@ from app.services.ai_call.livekit_egress import (
     LiveKitEgressRequestTimeout,
 )
 from app.services.ai_call.session_registry import utc_now
+
+
+def _with_optional_tenant(fn: object, tenant_id: str | None, kwargs: dict[str, object]) -> dict[str, object]:
+    if not tenant_id:
+        return kwargs
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if "tenant_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return {**kwargs, "tenant_id": tenant_id}
+    return kwargs
 
 
 class AiCallRecordingService:
@@ -103,9 +116,15 @@ class AiCallRecordingService:
 
         try:
             result = await self.egress_manager.start_room_audio_recording(
-                room_name=room_name,
-                call_id=call_id,
-                oss_config=oss_config,
+                **_with_optional_tenant(
+                    self.egress_manager.start_room_audio_recording,
+                    tenant_id,
+                    {
+                        "room_name": room_name,
+                        "call_id": call_id,
+                        "oss_config": oss_config,
+                    },
+                )
             )
             await self.repository.update_recording(
                 tenant_id=tenant_id,
@@ -495,11 +514,17 @@ class AiCallRecordingService:
                 await asyncio.sleep(delay_seconds)
             try:
                 result = await self.egress_manager.start_participant_audio_recording(
-                    room_name=room_name,
-                    call_id=call_id,
-                    track_role=track_role,
-                    participant_identity=participant_identity,
-                    oss_config=oss_config,
+                    **_with_optional_tenant(
+                        self.egress_manager.start_participant_audio_recording,
+                        tenant_id,
+                        {
+                            "room_name": room_name,
+                            "call_id": call_id,
+                            "track_role": track_role,
+                            "participant_identity": participant_identity,
+                            "oss_config": oss_config,
+                        },
+                    )
                 )
                 return await self.repository.update_recording_track(
                     tenant_id=tenant_id,

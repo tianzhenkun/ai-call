@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import ipaddress
 import socket
 from collections.abc import Awaitable, Callable
@@ -96,8 +97,22 @@ def _client_settings(config: Settings) -> NacosClientSettings:
     cache_dir = Path("storage/nacos/cache")
     log_dir = Path("storage/nacos/log")
     namespace_id = config.NACOS_DISCOVERY_NAMESPACE_ID.strip() or config.NACOS_NAMESPACE_ID
-    (cache_dir / "naming" / namespace_id).mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache_dir.chmod(0o700)
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log_dir.chmod(0o700)
+    supported_params = inspect.signature(NacosClientSettings).parameters
+    optional_tls_kwargs = {
+        k: v
+        for k, v in (
+            ("tls_enabled", config.NACOS_TLS_ENABLED),
+            ("allow_insecure_transport", config.NACOS_ALLOW_INSECURE_TRANSPORT),
+            ("tls_ca_file", config.NACOS_TLS_CA_FILE),
+            ("tls_cert_file", config.NACOS_TLS_CERT_FILE),
+            ("tls_key_file", config.NACOS_TLS_KEY_FILE),
+        )
+        if k in supported_params
+    }
     return NacosClientSettings(
         server_address=config.NACOS_SERVER_ADDRESS,
         namespace_id=namespace_id,
@@ -106,6 +121,7 @@ def _client_settings(config: Settings) -> NacosClientSettings:
         password=config.NACOS_PASSWORD.strip() or None,
         cache_dir=str(cache_dir),
         log_dir=str(log_dir),
+        **optional_tls_kwargs,
     )
 
 

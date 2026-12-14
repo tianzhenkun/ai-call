@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -666,6 +667,22 @@ _TERMINAL_EGRESS_STATUSES = frozenset(
 )
 
 
+def _with_optional_tenant(
+    fn: object,
+    tenant_id: str | None,
+    kwargs: dict[str, object],
+) -> dict[str, object]:
+    if not tenant_id:
+        return kwargs
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if "tenant_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return {**kwargs, "tenant_id": tenant_id}
+    return kwargs
+
+
 class LiveKitRuntimeProvider:
     """Owner-only adapter; provider I/O starts after resource snapshot loading."""
 
@@ -858,7 +875,14 @@ class LiveKitRuntimeProvider:
         effect: EffectClaim,
         resource: RuntimeProviderResource,
     ) -> ProviderObservation:
-        object_name = self._egress_manager.build_object_name(resource.call_id)
+        tenant_id = getattr(resource, "tenant_id", None)
+        object_name = self._egress_manager.build_object_name(
+            **_with_optional_tenant(
+                self._egress_manager.build_object_name,
+                tenant_id,
+                {"call_id": resource.call_id},
+            )
+        )
         if effect.reconcile_only:
             fact = (
                 await self._egress_manager.get_egress(resource.egress_id)
@@ -888,9 +912,15 @@ class LiveKitRuntimeProvider:
             )
         try:
             result = await self._egress_manager.start_room_audio_recording(
-                room_name=resource.room_name,
-                call_id=resource.call_id,
-                oss_config=oss_config,
+                **_with_optional_tenant(
+                    self._egress_manager.start_room_audio_recording,
+                    tenant_id,
+                    {
+                        "room_name": resource.room_name,
+                        "call_id": resource.call_id,
+                        "oss_config": oss_config,
+                    },
+                )
             )
         except TimeoutError:
             return ProviderObservation(
@@ -928,7 +958,14 @@ class LiveKitRuntimeProvider:
         effect: EffectClaim,
         resource: RuntimeProviderResource,
     ) -> ProviderObservation:
-        object_name = self._egress_manager.build_object_name(resource.call_id)
+        tenant_id = getattr(resource, "tenant_id", None)
+        object_name = self._egress_manager.build_object_name(
+            **_with_optional_tenant(
+                self._egress_manager.build_object_name,
+                tenant_id,
+                {"call_id": resource.call_id},
+            )
+        )
         egress_id = resource.egress_id
         if not egress_id:
             fact = await self._egress_manager.find_room_audio_recording(
@@ -994,10 +1031,17 @@ class LiveKitRuntimeProvider:
         effect: EffectClaim,
         resource: RuntimeProviderResource,
     ) -> ProviderObservation:
+        tenant_id = getattr(resource, "tenant_id", None)
         object_name = self._egress_manager.build_participant_object_name(
-            call_id=resource.call_id,
-            track_role="customer",
-            participant_identity=resource.customer_participant_identity,
+            **_with_optional_tenant(
+                self._egress_manager.build_participant_object_name,
+                tenant_id,
+                {
+                    "call_id": resource.call_id,
+                    "track_role": "customer",
+                    "participant_identity": resource.customer_participant_identity,
+                },
+            )
         )
         if effect.reconcile_only:
             fact = (
@@ -1029,11 +1073,17 @@ class LiveKitRuntimeProvider:
             )
         try:
             result = await self._egress_manager.start_participant_audio_recording(
-                room_name=resource.room_name,
-                call_id=resource.call_id,
-                track_role="customer",
-                participant_identity=resource.customer_participant_identity,
-                oss_config=oss_config,
+                **_with_optional_tenant(
+                    self._egress_manager.start_participant_audio_recording,
+                    tenant_id,
+                    {
+                        "room_name": resource.room_name,
+                        "call_id": resource.call_id,
+                        "track_role": "customer",
+                        "participant_identity": resource.customer_participant_identity,
+                        "oss_config": oss_config,
+                    },
+                )
             )
         except TimeoutError:
             return ProviderObservation(
@@ -1073,10 +1123,17 @@ class LiveKitRuntimeProvider:
         effect: EffectClaim,
         resource: RuntimeProviderResource,
     ) -> ProviderObservation:
+        tenant_id = getattr(resource, "tenant_id", None)
         object_name = self._egress_manager.build_participant_object_name(
-            call_id=resource.call_id,
-            track_role="customer",
-            participant_identity=resource.customer_participant_identity,
+            **_with_optional_tenant(
+                self._egress_manager.build_participant_object_name,
+                tenant_id,
+                {
+                    "call_id": resource.call_id,
+                    "track_role": "customer",
+                    "participant_identity": resource.customer_participant_identity,
+                },
+            )
         )
         egress_id = resource.egress_id
         if not egress_id:

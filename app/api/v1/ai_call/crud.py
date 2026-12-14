@@ -124,6 +124,7 @@ class AiCallRecordRepository:
         self,
         *,
         tenant_id: str | None = None,
+        created_by: int | None = None,
         call_id: str,
         business_type: str | None,
         business_id: str | None,
@@ -140,6 +141,7 @@ class AiCallRecordRepository:
         record = AiCallRecordModel(
             id=generate_snowflake_id(),
             tenant_id=tenant_id,
+            created_by=created_by,
             call_id=call_id,
             business_type=business_type,
             business_id=business_id,
@@ -646,17 +648,21 @@ class AiCallRecordRepository:
         *,
         callee_phone_number_hash: str,
         active_statuses: set[str],
+        tenant_id: str | None = None,
     ) -> AiCallRecordModel | None:
         if not callee_phone_number_hash or not active_statuses:
             return None
+        conditions = [
+            AiCallRecordModel.entry_type == "sip_outbound",
+            AiCallRecordModel.callee_phone_number_hash == callee_phone_number_hash,
+            AiCallRecordModel.status.in_(active_statuses),
+            AiCallRecordModel.ended_at.is_(None),
+        ]
+        if tenant_id is not None and str(tenant_id).strip():
+            conditions.append(AiCallRecordModel.tenant_id == str(tenant_id).strip())
         result = await self.db.execute(
             select(AiCallRecordModel)
-            .where(
-                AiCallRecordModel.entry_type == "sip_outbound",
-                AiCallRecordModel.callee_phone_number_hash == callee_phone_number_hash,
-                AiCallRecordModel.status.in_(active_statuses),
-                AiCallRecordModel.ended_at.is_(None),
-            )
+            .where(*conditions)
             .order_by(desc(AiCallRecordModel.started_at), desc(AiCallRecordModel.id))
             .limit(1)
         )
@@ -1146,9 +1152,16 @@ class AiCallRecordRepository:
         source: str,
         event_time: datetime,
         payload_json: str | None,
+        tenant_id: str | None = None,
     ) -> AiCallEventModel:
+        resolved_tenant_id = tenant_id
+        if resolved_tenant_id is None:
+            resolved_tenant_id = await self.db.scalar(
+                select(AiCallRecordModel.tenant_id).where(AiCallRecordModel.call_id == call_id)
+            )
         values = {
             "id": generate_snowflake_id(),
+            "tenant_id": resolved_tenant_id,
             "event_id": event_id,
             "call_id": call_id,
             "event_type": event_type,
@@ -1890,8 +1903,12 @@ class AiCallRecordRepository:
             return existing
 
         now = datetime.now(timezone.utc)
+        resolved_tenant_id = await self.db.scalar(
+            select(AiCallRecordModel.tenant_id).where(AiCallRecordModel.call_id == call_id)
+        )
         analysis = AiCallSemanticAnalysisModel(
             id=generate_snowflake_id(),
+            tenant_id=resolved_tenant_id,
             call_id=call_id,
             scene_code=scene_code,
             analysis_scene_code=analysis_scene_code,
@@ -3353,8 +3370,10 @@ class AiCallRecordRepository:
         if tenant_id or has_outbound_filters or user_id is not None:
             stmt = AiCallRecordRepository._join_record_outbound_context(stmt)
         if user_id is not None:
-            # 普通记录按原任务创建人归属；未能关联任务的历史记录不向账号开放。
-            stmt = stmt.where(AiCallOutboundTaskModel.created_by == user_id)
+            # 优先按 ai_call_record.created_by 归属（支持离职交接独立改归属），历史空值回退原任务创建人。
+            stmt = stmt.where(
+                func.coalesce(AiCallRecordModel.created_by, AiCallOutboundTaskModel.created_by) == user_id
+            )
         if tenant_id:
             tenant_conditions = [
                 and_(

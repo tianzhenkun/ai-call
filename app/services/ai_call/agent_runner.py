@@ -7719,6 +7719,20 @@ class RealtimeCallAgentRunner:
                 return
 
         if reason == "customer_request":
+            registry = getattr(self, "session_registry", None)
+            session_obj = registry.get(call_id) if registry is not None else None
+            if session_obj is not None and not self._handoff_enabled_for_session(session_obj):
+                await provider.submit_tool_result(
+                    tool_call_id,
+                    "当前通话暂不支持转接人工，请礼貌记录客户需求并说明稍后安排顾问联系。",
+                )
+                self._append_event(
+                    call_id,
+                    "handoff_tool_ignored",
+                    "agent",
+                    {"reason": "handoff_disabled_for_session", "toolCallId": tool_call_id},
+                )
+                return
             pending_result = self._handoff_tool_results.get(call_id)
             if pending_result is not None:
                 if pending_result[0] != tool_call_id:
@@ -11430,11 +11444,21 @@ class RealtimeCallAgentRunner:
         except asyncio.CancelledError:
             pass
 
+    def _handoff_enabled_for_session(self, session: CallSession) -> bool:
+        """动态感知当前通话是否启用人工转接（支持单任务/单租户配置覆盖 + 全局能力开关）。"""
+        explicit = self._config_value(session.effective_config, "handoff_enabled", None)
+        if isinstance(explicit, bool):
+            return explicit
+        from app.config.setting import settings as app_settings
+
+        return bool(self.handoff_prompt_constraint_enabled and app_settings.AI_CALL_HUMAN_WORKBENCH_ENABLED)
+
     def _session_config(self, session: CallSession) -> QwenRealtimeSessionConfig:
+        handoff_enabled = self._handoff_enabled_for_session(session)
         effective_instructions = self._config_value(session.effective_config, "instructions", None)
         if effective_instructions is None:
             instructions = str(self._config_value(session.effective_config, "prompt", ""))
-            if self.handoff_prompt_constraint_enabled:
+            if handoff_enabled:
                 instructions = self._with_handoff_capability_instructions(instructions)
             opening_message = str(
                 self._config_value(session.effective_config, "opening_message", "")
@@ -11457,7 +11481,12 @@ class RealtimeCallAgentRunner:
                 "联系号码的选择只表示联系意愿，不代表已安排回访或顾问联系。"
             )
         instructions = self._with_final_role_boundary_instructions(instructions)
-        tools = list(DEFAULT_REALTIME_TOOLS)
+        tools = [
+            tool
+            for tool in DEFAULT_REALTIME_TOOLS
+            if handoff_enabled
+            or (tool.get("name") or (tool.get("function") or {}).get("name")) != "request_handoff"
+        ]
         if self._is_sip_participant(session):
             tools.append(REPORT_CALL_ANSWER_TOOL)
         if session.knowledge_context is not None and self.knowledge_search_service is not None:
@@ -11469,9 +11498,10 @@ class RealtimeCallAgentRunner:
                         "\n本场景勾选多款产品且尚未选定介绍对象。客户说“你们这套”“这个产品”时不能确定具体产品，"
                         "先问想了解哪款产品。客户明确点名后再查对应产品，不得自行选择或介绍任何一款的功能。"
                     )
+                if handoff_enabled:
+                    instructions += "\n客户明确要把当前电话转给真人，按转人工规则调用 request_handoff。"
                 instructions += (
-                    "\n客户明确要把当前电话转给真人，按转人工规则调用 request_handoff。"
-                    "客户问业务环节由谁处理，若摘要已写明，直接说清楚该环节由谁负责。"
+                    "\n客户问业务环节由谁处理，若摘要已写明，直接说清楚该环节由谁负责。"
                     "遇到反问、否定问句或双方选择，第一句用主语和动作完整作答，避免单说是、不用或可以造成歧义。"
                     "摘要缺少所问事实时，第一步调用 search_scene_knowledge，等工具返回才开口；"
                     "不能跳过查询直接说不知道。即使检索命中同一主题，若没有所问属性，就简短说明无法确认，"

@@ -577,6 +577,7 @@ class AiCallSemanticAnalysisWorker:
                 call_id=job.call_id,
                 scene_code=job.scene_code,
                 reference_date=self.reference_date_factory(),
+                commit_between_steps=True,
             )
             await db.commit()
 
@@ -1855,6 +1856,7 @@ class AiCallSemanticAnalysisService:
         reference_date: str | None = None,
         now: datetime | None = None,
         force: bool = False,
+        commit_between_steps: bool = False,
     ) -> AiCallSemanticAnalysisModel:
         record = await self.repository.get_record(call_id)
         if scene_code is None:
@@ -1966,6 +1968,9 @@ class AiCallSemanticAnalysisService:
                 return failed
             return claimed
 
+        if commit_between_steps:
+            await self.repository.db.commit()
+
         try:
             raw_result = await self.analyzer.analyze(
                 transcript_snapshot=snapshot,
@@ -2031,10 +2036,16 @@ class AiCallSemanticAnalysisService:
         )
         if original_usage is None:
             return
+        owner_type = (getattr(task, "billing_owner_type", None) or "USER").strip().upper()
+        owner_id = (
+            str(getattr(task, "billing_owner_id", None) or "").strip()
+            or (str(record.tenant_id) if owner_type == "TENANT" else str(task.created_by))
+        )
         await enqueue_connected_call_usage(
             self.repository.db,
             tenant_id=str(record.tenant_id),
-            owner_id=str(task.created_by),
+            owner_type=owner_type,
+            owner_id=owner_id,
             attempt_id=attempt.id,
             call_id=call_id,
             duration_ms=max(0, int(record.duration_ms or 0)),

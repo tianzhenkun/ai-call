@@ -28,7 +28,12 @@ from app.api.v1.ai_call.model import (
 from app.api.v1.system.auth.schema import AuthSchema
 from app.common.response import ResponseSchema, SuccessResponse, TableResponse
 from app.config.setting import settings
-from app.core.dependencies import get_current_user, get_knowledge_manager, get_prompt_manager
+from app.core.dependencies import (
+    get_current_user,
+    get_current_user_no_tx,
+    get_knowledge_manager,
+    get_prompt_manager,
+)
 from app.core.exceptions import CustomException
 from app.core.security import OAuth2Schema
 from app.services.ai_call.billing_read import (
@@ -341,17 +346,85 @@ async def _get_sip_session_auth(
     service: Annotated[AiCallService, Depends(get_ai_call_service)],
     token: Annotated[str | None, Depends(OAuth2Schema)],
 ) -> AuthSchema | None:
-    if runtime_control_mode_for_entry(settings, "direct_sip") != "owner_command_v1":
-        return None
     record_service = getattr(service, "record_service", None)
     repository = getattr(record_service, "repository", None)
     db = getattr(repository, "db", None)
+    if not settings.JWT_ENABLE and runtime_control_mode_for_entry(settings, "direct_sip") != "owner_command_v1":
+        return None
     if db is None:
         raise CustomException(
             msg="Direct SIP 认证数据库会话缺失",
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
-    return await get_current_user(request=request, db=db, redis=None, token=token)
+    auth = await get_current_user(request=request, db=db, redis=None, token=token)
+    if settings.JWT_ENABLE and not settings.AI_CALL_DIRECT_SIP_ENABLED and not auth.is_platform_admin:
+        raise CustomException(
+            msg="生产环境禁止旁路直拨 SIP，请通过正式外呼任务发起呼叫",
+            code=10403,
+            status_code=403,
+        )
+    return auth
+
+
+def _is_record_tenant_scope(auth: AuthSchema) -> bool:
+    fn = getattr(auth, "is_tenant_scope", None)
+    return bool(fn("reach:record")) if callable(fn) else False
+
+
+async def _require_authenticated_session_access(
+    request: Request,
+    call_id: Annotated[str, Path(alias="callId")],
+    service: Annotated[AiCallService, Depends(get_ai_call_service)],
+    token: Annotated[str | None, Depends(OAuth2Schema)],
+) -> None:
+    """封堵旧版 /sessions/{callId}/* 免鉴权跨租户访问漏洞；写操作/重签 Token 严禁同租户跨归属人操作。"""
+    if not settings.JWT_ENABLE:
+        return
+    record_service = getattr(service, "record_service", None)
+    repository = getattr(record_service, "repository", None)
+    db = getattr(repository, "db", None)
+    if db is None:
+        raise CustomException(msg="认证已失效", code=10401, status_code=401)
+    auth = await get_current_user(request=request, db=db, redis=None, token=token)
+    tenant_id, user_id = _identity(auth)
+    is_read = request.method == "GET"
+    await service.require_record_for_tenant(
+        tenant_id=tenant_id,
+        call_id=call_id,
+        user_id=(None if (is_read and _is_record_tenant_scope(auth)) else user_id),
+        allow_assigned_follow_up=is_read,
+    )
+
+
+async def _require_legacy_handoff_access(
+    request: Request,
+    service: Annotated[AiCallService, Depends(get_ai_call_service)],
+    token: Annotated[str | None, Depends(OAuth2Schema)],
+) -> None:
+    """封堵旧版无鉴权 /handoffs/* 与 /handoff-agents/* 路由，并严格校验租户归属。"""
+    if not settings.JWT_ENABLE:
+        return
+    if not settings.AI_CALL_HUMAN_WORKBENCH_ENABLED:
+        raise CustomException(msg="人工坐席与转人工功能当前未启用", code=10403, status_code=403)
+    record_service = getattr(service, "record_service", None)
+    repository = getattr(record_service, "repository", None)
+    db = getattr(repository, "db", None)
+    if db is None:
+        raise CustomException(msg="认证已失效", code=10401, status_code=401)
+    auth = await get_current_user(request=request, db=db, redis=None, token=token)
+    if not auth.is_tenant_admin and auth.permissions.isdisjoint({"ai_call:agent:console", "ai_call:agent:manage", "*:*:*"}):
+        raise CustomException(msg="无权限操作", code=10403, status_code=403)
+    tenant_id, _ = _identity(auth)
+    handoff_id = (request.path_params or {}).get("handoffId")
+    if handoff_id:
+        handoff_tenant = await db.scalar(
+            select(AiCallHandoffModel.tenant_id).where(AiCallHandoffModel.handoff_id == str(handoff_id))
+        )
+        if handoff_tenant is None or handoff_tenant != tenant_id:
+            raise CustomException(msg="转人工任务不存在", status_code=404)
+    elif not auth.is_platform_admin:
+        # 旧版无 tenant_id 参数的 /handoffs/joinable 与 /handoff-agents/* 严禁多租户普通坐席跨租户调用，统一走 /agent-console/*
+        raise CustomException(msg="请使用企业坐席工作台接口访问转人工队列", code=10403, status_code=403)
 
 
 @AiCallRouter.post(
@@ -482,9 +555,56 @@ async def _require_record_for_current_tenant(
     await service.require_record_for_tenant(
         tenant_id=tenant_id,
         call_id=call_id,
-        user_id=user_id,
+        user_id=None if _is_record_tenant_scope(auth) else user_id,
         allow_assigned_follow_up=request.method == "GET",
     )
+
+
+async def _require_writable_record_for_current_tenant(
+    call_id: Annotated[str, Path(alias="callId")],
+    auth: Annotated[AuthSchema, Depends(get_current_user)],
+    service: Annotated[AiCallService, Depends(get_ai_call_service)],
+) -> None:
+    """通话记录写操作（重分析/复核/质检评分）严格校验归属人（防 TENANT 读视角越权修改同事记录）。"""
+    tenant_id, user_id = _identity(auth)
+    await service.require_record_for_tenant(
+        tenant_id=tenant_id,
+        call_id=call_id,
+        user_id=None if _is_record_tenant_scope(auth) else user_id,
+        allow_assigned_follow_up=False,
+    )
+    if getattr(auth, "data_view", None) is not None and _is_record_tenant_scope(auth):
+        from lingchen_sdk.auth import AssetWritePolicy
+        from app.api.v1.ai_call.outbound.rule_task_model import AiCallOutboundAttemptModel, AiCallOutboundTaskModel
+
+        row = (
+            await auth.db.execute(
+                select(AiCallRecordModel.created_by, AiCallOutboundTaskModel.created_by)
+                .outerjoin(
+                    AiCallOutboundAttemptModel,
+                    (AiCallOutboundAttemptModel.tenant_id == AiCallRecordModel.tenant_id)
+                    & (AiCallOutboundAttemptModel.call_id == AiCallRecordModel.call_id),
+                )
+                .outerjoin(
+                    AiCallOutboundTaskModel,
+                    (AiCallOutboundTaskModel.tenant_id == AiCallOutboundAttemptModel.tenant_id)
+                    & (AiCallOutboundTaskModel.id == AiCallOutboundAttemptModel.task_id),
+                )
+                .where(
+                    AiCallRecordModel.tenant_id == tenant_id,
+                    AiCallRecordModel.call_id == call_id,
+                )
+                .limit(1)
+            )
+        ).first()
+        record_owner_id = (row[0] if row and row[0] is not None else (row[1] if row else None))
+        auth.assert_writable(
+            record_owner_id,
+            policy=AssetWritePolicy.PERSONAL_WORKFLOW,
+            resource_code="reach:record",
+            action="操作",
+            resource_label="通话记录",
+        )
 
 
 async def _after_call_record_operator_scope(auth: AuthSchema) -> str | None:
@@ -563,6 +683,37 @@ async def get_prompt_by_creation_key_controller(
     )))
 
 
+def _is_knowledge_tenant_shared(auth: AuthSchema) -> bool:
+    return bool(
+        getattr(auth, "data_view", None) is not None
+        and auth.is_tenant_scope("reach:knowledge", respect_global_self_view=False)
+    )
+
+
+async def _assert_prompt_profile_writable(
+    auth: AuthSchema,
+    tenant_id: str,
+    profile_id: int,
+    *,
+    action: str,
+) -> None:
+    if getattr(auth, "data_view", None) is None:
+        return
+    from lingchen_sdk.auth import AssetWritePolicy
+    from app.api.v1.ai_call.model import AiCallPromptProfileModel
+
+    profile = await auth.db.get(AiCallPromptProfileModel, profile_id)
+    if profile is None or profile.tenant_id != tenant_id or profile.deleted_at is not None:
+        return
+    auth.assert_writable(
+        profile.created_by,
+        policy=AssetWritePolicy.SHARED_LIBRARY,
+        resource_code="reach:prompt",
+        action=action,
+        resource_label="业务场景话术",
+    )
+
+
 @AiCallRouter.post("/prompt-profiles/drafts", summary="首次模块保存创建草稿")
 async def create_prompt_draft_controller(
     request: PromptProfileDraftRequest,
@@ -573,7 +724,10 @@ async def create_prompt_draft_controller(
         await get_knowledge_manager(auth)
     tenant_id, user_id = _identity(auth)
     return SuccessResponse(data=PromptProfileOut.model_validate(await service.create_prompt_profile_draft(
-        tenant_id=tenant_id, values=request.model_dump(exclude_unset=True), created_by=user_id,
+        tenant_id=tenant_id,
+        values=request.model_dump(exclude_unset=True),
+        created_by=user_id,
+        knowledge_tenant_shared=_is_knowledge_tenant_shared(auth),
     )))
 
 
@@ -585,9 +739,13 @@ async def save_prompt_module_controller(
     service: Annotated[AiCallService, Depends(get_ai_call_service)],
 ) -> JSONResponse:
     tenant_id, user_id = _identity(auth)
+    await _assert_prompt_profile_writable(auth, tenant_id, profile_id, action="修改")
     return SuccessResponse(data=PromptProfileOut.model_validate(await service.save_prompt_profile_module(
-        tenant_id=tenant_id, profile_id=profile_id, values=request.model_dump(exclude_unset=True),
+        tenant_id=tenant_id,
+        profile_id=profile_id,
+        values=request.model_dump(exclude_unset=True),
         created_by=user_id,
+        knowledge_tenant_shared=_is_knowledge_tenant_shared(auth),
     )))
 
 
@@ -609,6 +767,7 @@ async def delete_prompt_profile_controller(
     service: Annotated[AiCallService, Depends(get_ai_call_service)],
 ) -> JSONResponse:
     tenant_id, user_id = _identity(auth)
+    await _assert_prompt_profile_writable(auth, tenant_id, profile_id, action="删除")
     return SuccessResponse(data=await service.delete_prompt_profile(
         tenant_id=tenant_id, profile_id=profile_id,
         expected_revision=request.expected_revision, deleted_by=user_id,
@@ -651,6 +810,7 @@ async def create_prompt_profile_controller(
         created_by_name=(
             getattr(user, "nick_name", None) or getattr(user, "user_name", None)
         ),
+        knowledge_tenant_shared=_is_knowledge_tenant_shared(auth),
     )
     return SuccessResponse(data=PromptProfileOut.model_validate(result), msg="创建成功")
 
@@ -667,6 +827,7 @@ async def update_prompt_profile_controller(
     service: Annotated[AiCallService, Depends(get_ai_call_service)],
 ) -> JSONResponse:
     tenant_id, user_id = _identity(auth)
+    await _assert_prompt_profile_writable(auth, tenant_id, profile_id, action="修改")
     user = auth.user
     values = request.model_dump()
     knowledge_snapshot_hash = values.pop("knowledge_version_snapshot_hash")
@@ -679,6 +840,7 @@ async def update_prompt_profile_controller(
         created_by_name=(
             getattr(user, "nick_name", None) or getattr(user, "user_name", None)
         ),
+        knowledge_tenant_shared=_is_knowledge_tenant_shared(auth),
     )
     return SuccessResponse(data=PromptProfileOut.model_validate(result), msg="保存成功")
 
@@ -721,6 +883,8 @@ async def update_prompt_common_config_controller(
     auth: Annotated[AuthSchema, Depends(get_prompt_manager)],
     service: Annotated[AiCallService, Depends(get_ai_call_service)],
 ) -> JSONResponse:
+    if settings.JWT_ENABLE and getattr(auth, "data_view", None) is not None and not auth.is_tenant_admin:
+        raise CustomException(msg="仅企业管理员可修改企业通用业务提示词", code=10403, status_code=403)
     tenant_id, _ = _identity(auth)
     result = await service.update_prompt_common_config(
         tenant_id=tenant_id,
@@ -849,6 +1013,7 @@ async def apply_prompt_profile_version_controller(
     request: PromptProfileRevisionRequest,
 ) -> JSONResponse:
     tenant_id, user_id = _identity(auth)
+    await _assert_prompt_profile_writable(auth, tenant_id, profile_id, action="应用历史版本")
     user = auth.user
     result = await service.apply_prompt_profile_version(
         tenant_id=tenant_id,
@@ -876,6 +1041,7 @@ async def update_prompt_profile_version_controller(
     service: Annotated[AiCallService, Depends(get_ai_call_service)],
 ) -> JSONResponse:
     tenant_id, _ = _identity(auth)
+    await _assert_prompt_profile_writable(auth, tenant_id, profile_id, action="修改版本名称")
     result = await service.update_prompt_profile_version_name(
         tenant_id=tenant_id,
         profile_id=profile_id,
@@ -901,6 +1067,7 @@ async def delete_prompt_profile_version_controller(
     expected_revision: Annotated[int, Query(alias="expectedRevision", ge=1)],
 ) -> JSONResponse:
     tenant_id, _ = _identity(auth)
+    await _assert_prompt_profile_writable(auth, tenant_id, profile_id, action="删除历史版本")
     await service.delete_prompt_profile_version(
         tenant_id=tenant_id,
         profile_id=profile_id,
@@ -956,13 +1123,21 @@ async def list_records_controller(
     ] = False,
     started_at_begin: Annotated[datetime | None, Query(alias="startedAtBegin")] = None,
     started_at_end: Annotated[datetime | None, Query(alias="startedAtEnd")] = None,
+    owner_user_id: Annotated[int | None, Query(alias="ownerUserId", gt=0)] = None,
     page_num: Annotated[int, Query(alias="pageNum", ge=1)] = 1,
     page_size: Annotated[int, Query(alias="pageSize", ge=1, le=1000)] = 10,
 ) -> JSONResponse:
     tenant_id, user_id = _identity(auth)
+    effective_user_id: int | None
+    if _is_record_tenant_scope(auth):
+        effective_user_id = owner_user_id
+    else:
+        if owner_user_id is not None and owner_user_id != user_id:
+            return TableResponse(rows=[], total=0, msg="查询成功")
+        effective_user_id = user_id
     result = await service.list_records(
         tenant_id=tenant_id,
-        user_id=user_id,
+        user_id=effective_user_id,
         call_id=call_id,
         task_id=task_id,
         target_id=target_id,
@@ -994,13 +1169,18 @@ async def list_records_controller(
 @AiCallRouter.post("/records/billing/query", summary="按通话记录批量查询费用")
 async def query_record_billing_controller(
     data: CallBillingQuery,
-    auth: Annotated[AuthSchema, Depends(get_current_user)],
+    auth: Annotated[AuthSchema, Depends(get_current_user_no_tx)],
     client: Annotated[CreditMeteringClient, Depends(get_billing_client)],
 ) -> JSONResponse:
     tenant_id, user_id = _identity(auth)
+    effective_user_id = None if _is_record_tenant_scope(auth) else user_id
     try:
         items = await query_call_billing(
-            auth.db, tenant_id=tenant_id, user_id=user_id, call_ids=data.call_ids, client=client,
+            auth.db,
+            tenant_id=tenant_id,
+            user_id=effective_user_id,
+            call_ids=data.call_ids,
+            client=client,
         )
     except (CreditMeteringUnavailable, CreditMeteringRejected) as exc:
         raise CustomException(msg=f"通话费用核对失败：{exc}", status_code=503) from exc
@@ -1080,7 +1260,7 @@ async def get_record_semantic_analysis_controller(
     "/records/{callId}/semantic-analysis/reanalyze",
     summary="重新生成通话语义分析",
     response_model=ResponseSchema[SemanticAnalysisOut],
-    dependencies=[Depends(_require_record_for_current_tenant)],
+    dependencies=[Depends(_require_writable_record_for_current_tenant)],
 )
 async def reanalyze_record_semantic_analysis_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1094,7 +1274,7 @@ async def reanalyze_record_semantic_analysis_controller(
     "/records/{callId}/classification-review",
     summary="复核 AI 客户分类",
     response_model=ResponseSchema[SemanticAnalysisOut],
-    dependencies=[Depends(_require_record_for_current_tenant)],
+    dependencies=[Depends(_require_writable_record_for_current_tenant)],
 )
 async def review_record_classification_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1146,7 +1326,7 @@ async def get_record_quality_controller(
     "/records/{callId}/quality/score",
     summary="立即生成通话质检评分",
     response_model=ResponseSchema[QualityDetailOut],
-    dependencies=[Depends(_require_record_for_current_tenant)],
+    dependencies=[Depends(_require_writable_record_for_current_tenant)],
 )
 async def score_record_quality_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1162,7 +1342,7 @@ async def score_record_quality_controller(
     "/records/{callId}/quality-review",
     summary="保存通话人工质检结果",
     response_model=ResponseSchema[QualityReviewOut],
-    dependencies=[Depends(_require_record_for_current_tenant)],
+    dependencies=[Depends(_require_writable_record_for_current_tenant)],
 )
 async def save_record_quality_review_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1246,6 +1426,7 @@ async def list_record_handoffs_controller(
     "/sessions/{callId}/token",
     summary="重新签发浏览器 Room Token",
     response_model=ResponseSchema[TokenOut],
+    dependencies=[Depends(_require_authenticated_session_access)],
 )
 async def reissue_token_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1259,6 +1440,7 @@ async def reissue_token_controller(
     "/sessions/{callId}",
     summary="查询会话状态",
     response_model=ResponseSchema[SessionStatusOut],
+    dependencies=[Depends(_require_authenticated_session_access)],
 )
 async def get_session_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1272,6 +1454,7 @@ async def get_session_controller(
     "/sessions/{callId}/events",
     summary="查询会话事件",
     response_model=ResponseSchema[EventListOut],
+    dependencies=[Depends(_require_authenticated_session_access)],
 )
 async def list_events_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1291,6 +1474,7 @@ async def list_events_controller(
     "/sessions/{callId}/dialogue-preview",
     summary="查询运行态对话文本预览",
     response_model=ResponseSchema[DialogueSegmentListOut],
+    dependencies=[Depends(_require_authenticated_session_access)],
 )
 async def list_dialogue_preview_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1304,6 +1488,7 @@ async def list_dialogue_preview_controller(
     "/sessions/{callId}/handoffs",
     summary="创建转人工请求",
     response_model=ResponseSchema[HandoffOut],
+    dependencies=[Depends(_require_authenticated_session_access), Depends(_require_legacy_handoff_access)],
 )
 async def create_handoff_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1323,6 +1508,7 @@ async def create_handoff_controller(
     "/sessions/{callId}/handoff",
     summary="查询当前转人工请求",
     response_model=ResponseSchema[HandoffOut | None],
+    dependencies=[Depends(_require_authenticated_session_access)],
 )
 async def get_current_handoff_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1339,6 +1525,7 @@ async def get_current_handoff_controller(
     "/sessions/{callId}/browser-events",
     summary="上报浏览器侧通话事件",
     response_model=ResponseSchema[EventOut],
+    dependencies=[Depends(_require_authenticated_session_access)],
 )
 async def report_browser_event_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1365,6 +1552,7 @@ async def report_browser_event_controller(
     "/sessions/{callId}/end",
     summary="结束会话",
     response_model=ResponseSchema[EndSessionOut],
+    dependencies=[Depends(_require_authenticated_session_access)],
 )
 async def end_session_controller(
     call_id: Annotated[str, Path(alias="callId")],
@@ -1378,6 +1566,7 @@ async def end_session_controller(
     "/handoffs/joinable",
     summary="查询可接入转人工请求",
     response_model=ResponseSchema[HandoffListOut],
+    dependencies=[Depends(_require_legacy_handoff_access)],
 )
 async def list_joinable_handoffs_controller(
     service: Annotated[AiCallService, Depends(get_ai_call_service)],
@@ -1391,6 +1580,7 @@ async def list_joinable_handoffs_controller(
     "/handoff-agents/{agentIdentity}",
     summary="查询坐席状态",
     response_model=ResponseSchema[HandoffAgentOut],
+    dependencies=[Depends(_require_legacy_handoff_access)],
 )
 async def get_handoff_agent_controller(
     agent_identity: Annotated[str, Path(alias="agentIdentity")],
@@ -1404,6 +1594,7 @@ async def get_handoff_agent_controller(
     "/handoff-agents/{agentIdentity}/status",
     summary="更新坐席状态",
     response_model=ResponseSchema[HandoffAgentOut],
+    dependencies=[Depends(_require_legacy_handoff_access)],
 )
 async def update_handoff_agent_status_controller(
     agent_identity: Annotated[str, Path(alias="agentIdentity")],
@@ -1422,6 +1613,7 @@ async def update_handoff_agent_status_controller(
     "/handoffs/{handoffId}/accept",
     summary="坐席接管转人工请求",
     response_model=ResponseSchema[AcceptHandoffOut],
+    dependencies=[Depends(_require_legacy_handoff_access)],
 )
 async def accept_handoff_controller(
     handoff_id: Annotated[str, Path(alias="handoffId")],
@@ -1439,6 +1631,7 @@ async def accept_handoff_controller(
     "/handoffs/{handoffId}/connected",
     summary="标记坐席已连接",
     response_model=ResponseSchema[HandoffOut],
+    dependencies=[Depends(_require_legacy_handoff_access)],
 )
 async def connect_handoff_controller(
     handoff_id: Annotated[str, Path(alias="handoffId")],
@@ -1452,6 +1645,7 @@ async def connect_handoff_controller(
     "/handoffs/{handoffId}/complete",
     summary="完成转人工",
     response_model=ResponseSchema[HandoffOut],
+    dependencies=[Depends(_require_legacy_handoff_access)],
 )
 async def complete_handoff_controller(
     handoff_id: Annotated[str, Path(alias="handoffId")],
@@ -1469,6 +1663,7 @@ async def complete_handoff_controller(
     "/handoffs/{handoffId}/cancel",
     summary="取消转人工",
     response_model=ResponseSchema[HandoffOut | RuntimeHandoffCommandOut],
+    dependencies=[Depends(_require_legacy_handoff_access)],
 )
 async def cancel_handoff_controller(
     handoff_id: Annotated[str, Path(alias="handoffId")],
@@ -1557,6 +1752,7 @@ async def cancel_handoff_controller(
     "/handoffs/{handoffId}/fail",
     summary="标记转人工失败",
     response_model=ResponseSchema[HandoffOut],
+    dependencies=[Depends(_require_legacy_handoff_access)],
 )
 async def fail_handoff_controller(
     handoff_id: Annotated[str, Path(alias="handoffId")],

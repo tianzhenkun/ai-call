@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select
@@ -33,21 +33,34 @@ EMAIL_ADJUSTMENT_PATH = "/system/credit/external/v1/charge-orders/adjustments"
 def _event_query(message):
     return select(ReachCreditUsageOutboxModel).where(
         ReachCreditUsageOutboxModel.tenant_id == message.tenant_id,
-        ReachCreditUsageOutboxModel.owner_id == message.owner_id,
         ReachCreditUsageOutboxModel.scenario_code == EMAIL_SCENARIO_CODE,
         ReachCreditUsageOutboxModel.source_id == message.id,
     )
 
 
-async def prepare_email_admission(session, message):
+async def prepare_email_admission(
+    session,
+    message,
+    *,
+    owner_type: str = "USER",
+    billing_owner_id: str | None = None,
+):
     event = await session.scalar(_event_query(message).with_for_update())
     if event is not None:
         if event.status != "admission":
             raise CreditAdmissionDenied("EMAIL_ADMISSION_USED", "该邮件的计费准入已经结束")
         return
-    stamp = datetime.now(timezone.utc)
+    stamp = datetime.now(UTC)
+    normalized_owner_type = (owner_type or "USER").strip().upper()
+    resolved_owner_id = (
+        str(billing_owner_id).strip()
+        if billing_owner_id and str(billing_owner_id).strip()
+        else (message.tenant_id if normalized_owner_type == "TENANT" else message.owner_id)
+    )
     session.add(ReachCreditUsageOutboxModel(
-        tenant_id=message.tenant_id, owner_id=message.owner_id,
+        tenant_id=message.tenant_id,
+        owner_type=normalized_owner_type,
+        owner_id=resolved_owner_id,
         product_code=CREDIT_PRODUCT_CODE, scenario_code=EMAIL_SCENARIO_CODE,
         meter_item_code=EMAIL_METER_ITEM_CODE, quantity=Decimal(0), source_id=message.id,
         idempotency_key=f"reach:email:{message.id}", occurred_at=stamp,
@@ -58,9 +71,24 @@ async def prepare_email_admission(session, message):
     ))
 
 
-async def require_email_admission(sessions, *, message_id, tenant_id, owner_id, client):
+async def require_email_admission(
+    sessions,
+    *,
+    message_id,
+    tenant_id,
+    owner_id,
+    client,
+    owner_type: str = "USER",
+    billing_owner_id: str | None = None,
+):
+    normalized_owner_type = (owner_type or "USER").strip().upper()
+    resolved_owner_id = (
+        str(billing_owner_id).strip()
+        if billing_owner_id and str(billing_owner_id).strip()
+        else (tenant_id if normalized_owner_type == "TENANT" else owner_id)
+    )
     eligibility = await client.post(CREDIT_ELIGIBILITY_PATH, {
-        "tenantId": tenant_id, "ownerType": "USER", "ownerId": owner_id,
+        "tenantId": tenant_id, "ownerType": normalized_owner_type, "ownerId": resolved_owner_id,
         "productCode": CREDIT_PRODUCT_CODE, "scenarioCode": EMAIL_SCENARIO_CODE,
         "meterItemCode": EMAIL_METER_ITEM_CODE, "estimatedPoints": "1",
     })
@@ -132,7 +160,7 @@ async def record_email_outcome(session, message):
     event = await session.scalar(_event_query(message).with_for_update())
     if event is None:
         return
-    _apply_email_outcome(event, message, datetime.now(timezone.utc))
+    _apply_email_outcome(event, message, datetime.now(UTC))
 
 
 def _apply_email_outcome(event, message, stamp):
@@ -144,7 +172,7 @@ def _apply_email_outcome(event, message, stamp):
     elif message.status == "accepted":
         admission["billingState"] = "chargeable"
         event.quantity = Decimal(1)
-        event.occurred_at = (message.sent_at or stamp).replace(tzinfo=timezone.utc)
+        event.occurred_at = (message.sent_at or stamp).replace(tzinfo=UTC)
         event.status, event.next_attempt_at = "pending", stamp
     elif message.status in {"failed", "cancelled"}:
         admission["billingState"] = "waived_not_accepted"
@@ -166,7 +194,6 @@ async def prepare_email_completion(session, event, stamp):
         return True
     message = await session.scalar(select(Message).where(
         Message.id == event.source_id, Message.tenant_id == event.tenant_id,
-        Message.owner_id == event.owner_id,
     ))
     if message is not None and message.status in {"accepted", "failed", "cancelled", "unknown"}:
         # 批量停止和重启恢复也按持久化结果收尾，不依赖本轮发送开关。
@@ -187,7 +214,7 @@ async def request_email_refund(session, message):
     event.admission_json = _json_body(admission)
     if event.status == "sent":
         event.status = "adjustment"
-        event.next_attempt_at = datetime.now(timezone.utc)
+        event.next_attempt_at = datetime.now(UTC)
 
 
 def freeze_email_refund(event):
@@ -237,5 +264,6 @@ async def dispatch_email_refund(client, payload, admission_json):
     result = await client.post(EMAIL_ADJUSTMENT_PATH, request)
     if not isinstance(result, dict) or not _fully_refunded(result, request["chargeOrderId"]):
         raise CreditMeteringUnavailable("平台尚未确认全额退还原消费单")
-    admission["receipt"] = receipt
+    refreshed = await _query(client, query, admission)
+    admission["receipt"] = refreshed if refreshed is not None else {**receipt, **result}
     return "waived", _json_body(admission)

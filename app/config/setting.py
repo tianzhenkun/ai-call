@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     NACOS_USERNAME: str = ""
     NACOS_PASSWORD: str = ""
     NACOS_INSTANCE_IP: str = "127.0.0.1"
+    NACOS_TLS_ENABLED: bool = True
+    NACOS_ALLOW_INSECURE_TRANSPORT: bool = False
+    NACOS_TLS_CA_FILE: str | None = None
+    NACOS_TLS_CERT_FILE: str | None = None
+    NACOS_TLS_KEY_FILE: str | None = None
 
     # ================================================= #
     # ******************* API文档配置 ****************** #
@@ -76,11 +81,19 @@ class Settings(BaseSettings):
     # ******************* 登录认证配置 ****************** #
     # ================================================= #
     JWT_ENABLE: bool = True  # 是否启用JWT认证
-    SECRET_KEY: str = "abcdefghijklmnopqrstuvwxyz"  # JWT密钥
+    SECRET_KEY: str = "abcdefghijklmnopqrstuvwxyz012345"  # JWT密钥（默认32字节，生产必须覆盖）
     PLATFORM_JWT_SECRET: str = ""  # 平台JWT密钥；为空时兼容旧SECRET_KEY配置
     PLATFORM_AUTH_ALLOWED_CLIENT_IDS: str = "e5cd7e4891bf95d1d19206ce24a7b32e"
     AI_CALL_PLATFORM_TENANT_ID: str = ""
     AI_CALL_LEGACY_DATA_TENANT_ID: str = ""
+    LINGCHEN_INTERNAL_DATA_VIEW_SECRET: str = ""
+    LINGCHEN_INTERNAL_TRANSFER_SECRET: str = ""
+    LINGCHEN_BILLING_BASE_URL: str = ""
+    LINGCHEN_SUBSCRIPTION_BASE_URL: str = ""
+    AI_CALL_LEGACY_SYSTEM_ROUTES_ENABLED: bool = False
+    AI_CALL_DIRECT_SIP_ENABLED: bool = False
+    AI_CALL_HUMAN_WORKBENCH_ENABLED: bool = False
+    AI_CALL_WORKER_MAX_CONCURRENCY: int = 8
     ALGORITHM: str = "HS256"  # JWT算法
     JWT_LEEWAY_SECONDS: int = 0
     JWT_AUDIENCE: str = ""

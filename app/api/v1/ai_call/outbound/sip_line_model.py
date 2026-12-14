@@ -128,6 +128,25 @@ class AiCallSipLineModel(MappedBase):
         nullable=False,
         comment="managed_trunk或ip_allowlist",
     )
+    managed_by: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="PLATFORM",
+        server_default="PLATFORM",
+        comment="线路管理归属：PLATFORM或TENANT",
+    )
+    trunk_scope: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="TENANT_DEDICATED",
+        server_default="TENANT_DEDICATED",
+        comment="Trunk共享范围：PLATFORM_SHARED或TENANT_DEDICATED",
+    )
+    global_max_concurrency: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="物理Trunk/Proxy全局最大并发上限，空时回退max_concurrency",
+    )
     caller_number: Mapped[str] = mapped_column(
         String(64),
         nullable=False,

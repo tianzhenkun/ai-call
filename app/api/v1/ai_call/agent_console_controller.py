@@ -23,6 +23,7 @@ from app.core.dependencies import (
     get_ai_call_manager,
     get_current_user,
     has_ai_call_tenant_management,
+    require_human_workbench_enabled,
 )
 from app.core.exceptions import CustomException
 from app.services.ai_call.agent_console_reconciler import (
@@ -60,17 +61,17 @@ from .service import (
 AgentConsoleRouter = APIRouter(
     prefix="/agent-console",
     tags=["AI Call 坐席工作台"],
-    dependencies=[Depends(get_ai_call_console)],
+    dependencies=[Depends(require_human_workbench_enabled), Depends(get_ai_call_console)],
 )
 AgentAdminRouter = APIRouter(
     prefix="/admin",
     tags=["AI Call 坐席管理"],
-    dependencies=[Depends(get_ai_call_agent_manager)],
+    dependencies=[Depends(require_human_workbench_enabled), Depends(get_ai_call_agent_manager)],
 )
 FollowUpOverviewRouter = APIRouter(
     prefix="/admin",
     tags=["AI Call 回访总览"],
-    dependencies=[Depends(get_ai_call_manager)],
+    dependencies=[Depends(require_human_workbench_enabled), Depends(get_ai_call_manager)],
 )
 
 AuthenticatedUser = Annotated[AuthSchema, Depends(get_current_user)]
@@ -118,7 +119,10 @@ async def get_agent_console_reconciler(
 
 
 def _tenant_id(auth: AuthSchema) -> str:
-    return str(getattr(auth.user, "tenant_id", None) or "000000")
+    tenant_id = str(getattr(auth.user, "tenant_id", None) or "").strip()
+    if not tenant_id:
+        raise CustomException(msg="认证缺少租户上下文，请重新登录", code=10401, status_code=401)
+    return tenant_id
 
 
 def _sse_event(event) -> str:

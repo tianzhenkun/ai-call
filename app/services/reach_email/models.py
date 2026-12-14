@@ -88,6 +88,10 @@ class Task(EmailRow):
     start_key: Mapped[str | None] = mapped_column(String(128))
     recipient_count: Mapped[int] = mapped_column(Integer, default=0)
     daily_limit: Mapped[int] = mapped_column(Integer, default=50)
+    billing_owner_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="USER", server_default="USER"
+    )
+    billing_owner_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class Lead(EmailRow):

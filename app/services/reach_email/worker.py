@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import re
+import signal
 import traceback
 from datetime import timedelta
 from time import monotonic, perf_counter
@@ -143,6 +144,18 @@ class EmailWorker:
             except IntegrityError:
                 await db.rollback()
                 return False
+
+    async def release(self):
+        try:
+            async with self.sessions() as db:
+                await db.execute(
+                    update(WorkerLease)
+                    .where(WorkerLease.id == 'email', WorkerLease.token == self.token)
+                    .values(expires_at=now() - timedelta(seconds=1))
+                )
+                await db.commit()
+        except Exception:
+            log.warning('EMAIL_WORKER_LEASE_RELEASE_FAILED')
 
     async def require_lease(self, db):
         lease = await db.scalar(select(WorkerLease).where(WorkerLease.id == 'email').with_for_update())
@@ -369,9 +382,21 @@ class EmailWorker:
             message.lease_until = now() + timedelta(seconds=LEASE_SECONDS)
             message.attempt_count += 1
             credit_enabled = app_settings.REACH_EMAIL_CREDIT_ENABLED
+            billing_owner_type = (
+                getattr(task, "billing_owner_type", None) or "USER"
+            ).strip().upper()
+            billing_owner_id = (
+                getattr(task, "billing_owner_id", None)
+                or (message.tenant_id if billing_owner_type == "TENANT" else message.owner_id)
+            )
             if credit_enabled:
                 from app.services.reach_email.credit import prepare_email_admission
-                await prepare_email_admission(db, message)
+                await prepare_email_admission(
+                    db,
+                    message,
+                    owner_type=billing_owner_type,
+                    billing_owner_id=billing_owner_id,
+                )
             interval = await db.scalar(select(func.max(Account.interval_seconds)).where(
                 *scope(Account, account), Account.email == account.email))
             account.next_send_at = now() + timedelta(seconds=interval)
@@ -380,13 +405,13 @@ class EmailWorker:
                               created_at=now())
             db.add(attempt)
             await db.flush()
-            return message, attempt.id, config, account.version, credit_enabled
+            return message, attempt.id, config, account.version, credit_enabled, billing_owner_type, billing_owner_id
 
     async def send_one(self, identity):
         claimed = await self.claim(identity)
         if not claimed:
             return
-        message, attempt_id, config, account_version, credit_enabled = claimed
+        message, attempt_id, config, account_version, credit_enabled, billing_owner_type, billing_owner_id = claimed
         submitted = False
         started = perf_counter()
         stage = 'load_attachments'
@@ -422,11 +447,24 @@ class EmailWorker:
                             or current.lease_until <= now()):
                             raise OutlookError('ACCOUNT_CHANGED', '邮箱或发送任务已变更，请重试。')
                 if credit_enabled:
+                    from app.core.entitlement import get_reach_entitlement_gate
                     from app.services.reach_email.credit import require_email_admission
+
+                    if not await get_reach_entitlement_gate().ais_active(message.tenant_id, "reach"):
+                        raise CreditAdmissionDenied(
+                            "TENANT_ENTITLEMENT_INACTIVE",
+                            "当前企业 Reach 订阅不可用或处于宽限只读期，暂停发送邮件",
+                        )
                     stage = 'credit_admission'
-                    await require_email_admission(self.sessions, message_id=message.id,
-                        tenant_id=message.tenant_id, owner_id=message.owner_id,
-                        client=CreditMeteringClient.from_settings())
+                    await require_email_admission(
+                        self.sessions,
+                        message_id=message.id,
+                        tenant_id=message.tenant_id,
+                        owner_id=message.owner_id,
+                        owner_type=billing_owner_type,
+                        billing_owner_id=billing_owner_id,
+                        client=CreditMeteringClient.from_settings(),
+                    )
                     async with self.sessions() as db:
                         await self.require_lease(db)
                         current = await db.scalar(owned(Message, message, message.id))
@@ -872,9 +910,23 @@ async def main():
     options = {} if settings.DATABASE_TYPE == 'sqlite' else {'pool_size': 2, 'max_overflow': 0}
     engine = create_async_engine(settings.ASYNC_DB_URI, pool_pre_ping=True, **options)
     worker = EmailWorker(async_sessionmaker(engine, expire_on_commit=False), cipher, store, ai)
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    if main_task is not None:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, main_task.cancel)
+            except (NotImplementedError, RuntimeError):
+                pass
     heartbeat = None
+    acquired = False
     try:
-        if not await worker.acquire():
+        for _ in range(10):
+            if await worker.acquire():
+                acquired = True
+                break
+            await asyncio.sleep(3)
+        if not acquired:
             raise RuntimeError('EMAIL_WORKER_ALREADY_RUNNING')
         heartbeat = asyncio.create_task(worker.heartbeat())
         while True:
@@ -890,6 +942,8 @@ async def main():
         if heartbeat:
             heartbeat.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
+        if acquired:
+            await worker.release()
         await engine.dispose()
 
 

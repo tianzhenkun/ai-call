@@ -123,6 +123,10 @@ class AiCallOutboundTaskModel(MappedBase):
     error_message: Mapped[str | None] = mapped_column(String(1000))
     created_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_by_name: Mapped[str | None] = mapped_column(String(100))
+    billing_owner_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="USER", server_default="USER"
+    )
+    billing_owner_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -251,9 +255,13 @@ class AiCallOutboundExceptionBatchModel(MappedBase):
     target_count: Mapped[int] = mapped_column(Integer, nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
-    active_slot: Mapped[str | None] = mapped_column(String(32))
+    active_slot: Mapped[str | None] = mapped_column(String(64))
     created_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_by_name: Mapped[str | None] = mapped_column(String(100))
+    billing_owner_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="USER", server_default="USER"
+    )
+    billing_owner_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

@@ -1,5 +1,6 @@
 import time
 
+from lingchen_sdk.auth import set_current_data_view
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.base import (
     BaseHTTPMiddleware,
@@ -92,6 +93,8 @@ class RequestLogMiddleware(BaseHTTPMiddleware):
         except CustomException as e:
             log.error(f"中间件处理异常: {e!s}")
             return ErrorResponse(msg="系统异常，请联系管理员", data=str(e))
+        finally:
+            set_current_data_view(None)
 
 
 class CustomGZipMiddleware(GZipMiddleware):

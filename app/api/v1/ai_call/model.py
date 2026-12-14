@@ -117,7 +117,12 @@ class AiCallRecordModel(MappedBase):
         autoincrement=False,
         comment="雪花主键",
     )
-    tenant_id: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    tenant_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment="归属用户ID",
+    )
     call_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="通话业务ID")
     follow_up_id: Mapped[int | None] = mapped_column(
         BigInteger,
@@ -329,6 +334,7 @@ class AiCallEventModel(MappedBase):
         autoincrement=False,
         comment="雪花主键",
     )
+    tenant_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="租户ID")
     call_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="通话业务ID")
     event_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="事件业务ID")
     event_type: Mapped[str] = mapped_column(String(80), nullable=False, comment="事件类型")
@@ -737,6 +743,7 @@ class AiCallAsrJobModel(MappedBase):
         autoincrement=False,
         comment="雪花主键",
     )
+    tenant_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="租户ID")
     call_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="通话业务ID")
     track_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="分轨录音ID")
     track_role: Mapped[str] = mapped_column(String(32), nullable=False, comment="轨道角色")
@@ -823,6 +830,7 @@ class AiCallSemanticAnalysisModel(MappedBase):
         autoincrement=False,
         comment="雪花主键",
     )
+    tenant_id: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="租户ID")
     call_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="通话业务ID")
     scene_code: Mapped[str | None] = mapped_column(
         String(64),
@@ -1875,7 +1883,9 @@ class AiCallPromptProfileModel(MappedBase):
         autoincrement=False,
         comment="雪花主键",
     )
-    tenant_id: Mapped[str] = mapped_column(String(20), nullable=False, comment="租户ID")
+    tenant_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="租户ID")
+    created_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="创建人用户ID")
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, comment="更新人用户ID")
     scene_code: Mapped[str] = mapped_column(
         String(64),
         nullable=False,

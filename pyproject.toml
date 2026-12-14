@@ -23,7 +23,7 @@ dependencies = [
     "livekit>=1.1,<2.0",
     "livekit-api>=1.0,<2.0",
     "lingchen-knowledge[media]==0.8.4",
-    "lingchen-platform-sdk[nacos]",
+    "lingchen-platform-sdk[nacos,sqlalchemy,fastapi]",
     "loguru==0.7.3",
     "mutagen==1.47.0",
     "numpy>=2,<3",
@@ -73,7 +73,7 @@ explicit = true
 [tool.uv.sources]
 lingchen-knowledge = { path = "vendor/lingchen_knowledge-0.8.4-py3-none-any.whl" }
 cos-python-sdk-v5 = { index = "pypi-cos" }
-lingchen-platform-sdk = { git = "ssh://git@github.com/tianzhenkun/lingchen-python-sdk.git", rev = "485b8a77e203bc769c9d24e4109fea723ef1c9b9", subdirectory = "packages/lingchen-platform-sdk" }
+lingchen-platform-sdk = { path = "vendor/lingchen_platform_sdk-0.2.0-py3-none-any.whl" }
 
 [tool.ruff]
 line-length = 100

@@ -32,6 +32,8 @@ from app.core.security import decode_access_token
 def _build_ruoyi_token(user_id: int, username: str, tenant_id: str) -> str:
     return jwt.encode(
         {
+            "loginType": "login",
+            "loginId": f"sys_user:{user_id}",
             "userId": user_id,
             "userName": username,
             "tenantId": tenant_id,

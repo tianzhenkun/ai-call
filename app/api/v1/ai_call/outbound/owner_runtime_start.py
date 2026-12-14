@@ -82,6 +82,7 @@ class OwnerRuntimeOutboundStart:
         ).create_start_call(
             StartCallIntent(
                 tenant_id=request.tenant_id,
+                created_by=request.created_by,
                 entry_type="outbound" if request.answer_mode == "linphone" else "web",
                 idempotency_key=idempotency_key,
                 payload=payload,

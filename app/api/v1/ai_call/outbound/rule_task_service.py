@@ -350,6 +350,10 @@ class OutboundRuleTaskService:
         user_name: str | None,
         idempotency_key: str,
         request: CreateTaskRequest,
+        *,
+        billing_owner_type: str = "USER",
+        billing_owner_id: str | None = None,
+        knowledge_tenant_shared: bool = False,
     ) -> tuple[AiCallOutboundTaskModel, bool]:
         key = idempotency_key.strip()
         if not key or len(key) > 128:
@@ -357,7 +361,14 @@ class OutboundRuleTaskService:
                 msg="Idempotency-Key 不合法",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        await begin_sqlite_immediate_write(db)
+        normalized_owner_type = (billing_owner_type or "USER").strip().upper()
+        if normalized_owner_type not in {"USER", "TENANT"}:
+            normalized_owner_type = "USER"
+        resolved_billing_owner_id = (
+            str(billing_owner_id).strip()
+            if billing_owner_id and str(billing_owner_id).strip()
+            else (tenant_id if normalized_owner_type == "TENANT" else str(user_id))
+        )
         validation_id = self._business_id(request.validation_id, "validationId")
         fingerprint = self._fingerprint(request)
         existing = await db.scalar(
@@ -378,12 +389,17 @@ class OutboundRuleTaskService:
                 )
             return existing, False
 
+        # 释放前序只读事务，确保外部 HTTP 计费准入检查与 SQLite IMMEDIATE 写事务均不持锁跨 I/O
+        if db.in_transaction():
+            await db.rollback()
         if request.answer_mode == "linphone" and self.credit_metering_client is not None:
             await require_credit_eligible_for_request(
                 self.credit_metering_client,
                 tenant_id=tenant_id,
-                owner_id=str(user_id),
+                owner_id=resolved_billing_owner_id,
+                owner_type=normalized_owner_type,
             )
+        await begin_sqlite_immediate_write(db)
 
         validation = await db.scalar(
             select(AiCallOutboundValidationModel).where(
@@ -448,6 +464,7 @@ class OutboundRuleTaskService:
             user_id=user_id,
             prompt_profile_id=prompt.id,
             frozen_at=now,
+            tenant_shared=knowledge_tenant_shared,
         )
         snapshot = {
             "request": {**request_config, "model": voice.target_model},
@@ -522,6 +539,8 @@ class OutboundRuleTaskService:
             error_message=None,
             created_by=user_id,
             created_by_name=user_name,
+            billing_owner_type=normalized_owner_type,
+            billing_owner_id=resolved_billing_owner_id,
             created_at=now,
             updated_at=now,
         )
@@ -550,6 +569,7 @@ class OutboundRuleTaskService:
         user_id: int,
         prompt_profile_id: int,
         frozen_at: datetime,
+        tenant_shared: bool = False,
     ) -> dict[str, object]:
         from app.services.ai_call.knowledge import (
             RETRIEVER_VERSION,
@@ -564,6 +584,7 @@ class OutboundRuleTaskService:
             tenant_id=tenant_id,
             user_id=user_id,
             prompt_profile_id=prompt_profile_id,
+            tenant_shared=tenant_shared,
         )
         chunk_count = sum(version.chunk_count for version in versions)
         if chunk_count > MAX_FROZEN_KNOWLEDGE_CHUNKS:
@@ -581,7 +602,7 @@ class OutboundRuleTaskService:
                 raise CustomException(msg="所选知识资料正在整理产品章节和常见问法，请稍后创建任务", status_code=409)
             retriever = SPOKEN_VERSION
             product_scope["products"] = await indexed_products(db, tenant_id, versions)
-        return {
+        result: dict[str, object] = {
             **product_scope,
             "promptProfileId": str(prompt_profile_id),
             "versionIds": [str(version.id) for version in versions],
@@ -589,6 +610,9 @@ class OutboundRuleTaskService:
             "retrieverVersion": retriever,
             "frozenAt": frozen_at.isoformat(),
         }
+        if tenant_shared:
+            result["knowledgeScope"] = "TENANT"
+        return result
 
     async def _resolve_validation_line(
         self,
@@ -614,7 +638,7 @@ class OutboundRuleTaskService:
                 status_code=status.HTTP_409_CONFLICT,
             )
         try:
-            line = await self.line_service.get_line(
+            line, _ = await self.line_service.get_accessible_line(
                 db,
                 tenant_id,
                 validation.line_id,
@@ -839,6 +863,33 @@ class OutboundRuleTaskService:
         task_id: int,
         action: str,
     ) -> AcceptedCommandOut:
+        # resume 需要先调外部计费 /eligibility 与对账 /query，必须放在获取任务行锁之前
+        if action == "resume" and self.credit_metering_client is not None:
+            preview = await db.scalar(
+                select(AiCallOutboundTaskModel).where(
+                    AiCallOutboundTaskModel.tenant_id == tenant_id,
+                    AiCallOutboundTaskModel.id == task_id,
+                )
+            )
+            if preview is None:
+                raise CustomException(msg="外呼任务不存在", status_code=status.HTTP_404_NOT_FOUND)
+            if preview.status == "PAUSED" and preview.answer_mode == "linphone":
+                preview_tenant_id = preview.tenant_id
+                owner_type = (getattr(preview, "billing_owner_type", None) or "USER").strip().upper()
+                owner_id = (
+                    str(getattr(preview, "billing_owner_id", None) or "").strip()
+                    or (preview_tenant_id if owner_type == "TENANT" else str(preview.created_by))
+                )
+                if db.in_transaction():
+                    await db.rollback()
+                await prepare_outbound_credit_resume(
+                    db,
+                    client=self.credit_metering_client,
+                    tenant_id=preview_tenant_id,
+                    owner_id=owner_id,
+                    owner_type=owner_type,
+                )
+
         task = await self._get_task_for_update(db, tenant_id, task_id)
         allowed = {
             "pause": {"RUNNING"},
@@ -865,13 +916,6 @@ class OutboundRuleTaskService:
                 "PAUSING" if await self._active_target_count(db, tenant_id, task_id) else "PAUSED"
             )
         elif action == "resume":
-            if task.answer_mode == "linphone" and self.credit_metering_client is not None:
-                await prepare_outbound_credit_resume(
-                    db,
-                    client=self.credit_metering_client,
-                    tenant_id=task.tenant_id,
-                    owner_id=str(task.created_by),
-                )
             task.status = "RUNNING"
             task.next_dispatch_at = None
             task.error_message = None
@@ -1103,9 +1147,9 @@ class OutboundRuleTaskService:
         db: AsyncSession,
         *,
         tenant_id: str,
-        user_id: int,
         voice: str,
         lock_tenant_voice: bool,
+        user_id: int | None = None,
         target_model: str | None = None,
     ) -> AiCallVoiceProfileModel | AiCallTenantVoiceProfileModel:
         builtin_voice = await db.scalar(
@@ -1121,12 +1165,14 @@ class OutboundRuleTaskService:
         if builtin_voice is not None:
             return builtin_voice
 
-        tenant_statement = select(AiCallTenantVoiceProfileModel).where(
+        tenant_conditions = [
             AiCallTenantVoiceProfileModel.tenant_id == tenant_id,
-            AiCallTenantVoiceProfileModel.created_by == user_id,
             AiCallTenantVoiceProfileModel.target_model == (target_model or REACH_REALTIME_MODEL),
             AiCallTenantVoiceProfileModel.voice == voice,
-        )
+        ]
+        if user_id is not None:
+            tenant_conditions.append(AiCallTenantVoiceProfileModel.created_by == user_id)
+        tenant_statement = select(AiCallTenantVoiceProfileModel).where(*tenant_conditions)
         if lock_tenant_voice:
             tenant_statement = tenant_statement.with_for_update(read=True)
         tenant_voice = await db.scalar(tenant_statement)

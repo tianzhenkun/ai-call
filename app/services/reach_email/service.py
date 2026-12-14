@@ -76,7 +76,17 @@ def scope(model, tenant, owner):
 
 
 class EmailService:
-    def __init__(self, db, tenant: str, owner: str, encryption_key: str, store=None):
+    def __init__(
+        self,
+        db,
+        tenant: str,
+        owner: str,
+        encryption_key: str,
+        store=None,
+        *,
+        billing_owner_type: str = "USER",
+        billing_owner_id: str | None = None,
+    ):
         if not tenant or not owner:
             raise ValueError("缺少有效用户或租户身份")
         self.db, self.tenant, self.owner, self.key, self.store = (
@@ -85,6 +95,13 @@ class EmailService:
             str(owner),
             encryption_key,
             store,
+        )
+        norm_type = (billing_owner_type or "USER").strip().upper()
+        self.billing_owner_type = norm_type if norm_type in {"USER", "TENANT"} else "USER"
+        self.billing_owner_id = (
+            str(billing_owner_id).strip()
+            if billing_owner_id and str(billing_owner_id).strip()
+            else (self.tenant if self.billing_owner_type == "TENANT" else self.owner)
         )
 
     def query(self, model):
@@ -385,6 +402,8 @@ class EmailService:
             content=dump(data.content.model_dump(by_alias=True)),
             daily_limit=data.settings.daily_limit,
             recipient_count=report["validCount"],
+            billing_owner_type=self.billing_owner_type,
+            billing_owner_id=self.billing_owner_id,
         )
         await self.attachments(data.content.attachment_ids)
         for record in report["records"]:

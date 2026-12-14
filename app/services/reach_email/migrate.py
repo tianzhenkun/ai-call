@@ -71,6 +71,24 @@ def migrate_tables(conn):
     columns = {column["name"] for column in inspect(conn).get_columns("reach_email_task")}
     if "sender_allocation_state" not in columns:
         conn.execute(text("ALTER TABLE reach_email_task ADD COLUMN sender_allocation_state TEXT"))
+    if "billing_owner_type" not in columns:
+        conn.execute(
+            text(
+                "ALTER TABLE reach_email_task ADD COLUMN billing_owner_type VARCHAR(16) NOT NULL DEFAULT 'USER'"
+            )
+        )
+    if "billing_owner_id" not in columns:
+        conn.execute(text("ALTER TABLE reach_email_task ADD COLUMN billing_owner_id VARCHAR(64)"))
+    if inspect(conn).has_table("reach_credit_usage_outbox"):
+        outbox_cols = {
+            column["name"] for column in inspect(conn).get_columns("reach_credit_usage_outbox")
+        }
+        if "owner_type" not in outbox_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE reach_credit_usage_outbox ADD COLUMN owner_type VARCHAR(16) NOT NULL DEFAULT 'USER'"
+                )
+            )
     columns = {column["name"] for column in inspect(conn).get_columns("reach_email_lead")}
     if "last_read_reply_at" not in columns:
         conn.execute(text("ALTER TABLE reach_email_lead ADD COLUMN last_read_reply_at TIMESTAMP"))

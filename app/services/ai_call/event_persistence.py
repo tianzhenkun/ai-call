@@ -221,30 +221,31 @@ class AiCallEventPersistenceWorker:
         for call_id in sorted(call_ids):
             try:
                 async with self.session_factory() as db:
-                    async with db.begin():
-                        repository = AiCallRecordRepository(db)
-                        recording_service = self._build_recording_service(repository)
-                        record = await repository.get_record(call_id)
-                        tenant_id = str(record.tenant_id or "").strip() if record else ""
-                        if not tenant_id:
-                            raise RuntimeError(
-                                "terminal recording cleanup missing tenant context: "
-                                f"call_id={call_id}"
-                            )
-                        await recording_service.stop_for_session(
+                    repository = AiCallRecordRepository(db)
+                    recording_service = self._build_recording_service(repository)
+                    record = await repository.get_record(call_id)
+                    tenant_id = str(record.tenant_id or "").strip() if record else ""
+                    if not tenant_id:
+                        raise RuntimeError(
+                            "terminal recording cleanup missing tenant context: "
+                            f"call_id={call_id}"
+                        )
+                    await db.commit()
+                    await recording_service.stop_for_session(
+                        tenant_id=tenant_id,
+                        call_id=call_id,
+                    )
+                    ready_for_asr = (
+                        await recording_service.is_ready_for_offline_asr(
                             tenant_id=tenant_id,
                             call_id=call_id,
                         )
-                        ready_for_asr = (
-                            await recording_service.is_ready_for_offline_asr(
-                                tenant_id=tenant_id,
-                                call_id=call_id,
-                            )
-                        )
-                    from app.api.v1.ai_call.service import enqueue_ai_call_offline_asr
+                    )
+                    await db.commit()
+                from app.api.v1.ai_call.service import enqueue_ai_call_offline_asr
 
-                    if ready_for_asr:
-                        enqueue_ai_call_offline_asr(call_id)
+                if ready_for_asr:
+                    enqueue_ai_call_offline_asr(call_id)
             except Exception as exc:
                 log.warning(
                     "AI Call 终态录音后台停止失败: callId={}, errorType={}, message={}",

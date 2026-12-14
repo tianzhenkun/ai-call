@@ -8,7 +8,6 @@ from fastapi.responses import JSONResponse
 from app.api.v1.system.auth.schema import AuthSchema
 from app.common.response import ResponseSchema, SuccessResponse
 from app.core.database import async_db_session
-from app.core.dependencies import get_current_user
 
 from .controller import _identity
 from .linphone_test_schema import (
@@ -18,6 +17,7 @@ from .linphone_test_schema import (
     LinphoneTestStatusOut,
 )
 from .linphone_test_service import LinphoneTestService
+from .rule_task_controller import _get_owned_task_auth, _get_writable_task_auth
 from .rule_task_schema import AcceptedCommandOut
 
 LinphoneTestRouter = APIRouter(
@@ -41,7 +41,7 @@ def get_linphone_test_service() -> LinphoneTestService:
 )
 async def get_test_capability_controller(
     task_id: Annotated[int, Path(gt=0)],
-    auth: Annotated[AuthSchema, Depends(get_current_user)],
+    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
     service: Annotated[
         LinphoneTestService,
         Depends(get_linphone_test_service),
@@ -60,7 +60,7 @@ async def get_test_capability_controller(
 async def run_linphone_test_controller(
     task_id: Annotated[int, Path(gt=0)],
     request: LinphoneTestRunIn,
-    auth: Annotated[AuthSchema, Depends(get_current_user)],
+    auth: Annotated[AuthSchema, Depends(_get_writable_task_auth)],
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
     service: Annotated[
         LinphoneTestService,
@@ -84,7 +84,7 @@ async def run_linphone_test_controller(
 )
 async def get_test_status_controller(
     task_id: Annotated[int, Path(gt=0)],
-    auth: Annotated[AuthSchema, Depends(get_current_user)],
+    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
     service: Annotated[
         LinphoneTestService,
         Depends(get_linphone_test_service),
@@ -102,7 +102,7 @@ async def get_test_status_controller(
 )
 async def end_active_test_call_controller(
     task_id: Annotated[int, Path(gt=0)],
-    auth: Annotated[AuthSchema, Depends(get_current_user)],
+    auth: Annotated[AuthSchema, Depends(_get_writable_task_auth)],
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
     service: Annotated[
         LinphoneTestService,

@@ -18,7 +18,7 @@ from app.api.v1.system.auth.schema import AuthSchema
 from app.common.response import ErrorResponse, SuccessResponse
 from app.config.setting import settings
 from app.core.database import async_db_session
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, get_current_user_no_tx
 from app.core.exceptions import CustomException
 from app.services.ai_call.billing_read import (
     EmailMessageBillingQuery,
@@ -163,17 +163,33 @@ def _email_identity(request: Request):
     return str(tenant), str(owner)
 
 
-async def billing_service(request: Request, auth: AuthSchema = Depends(get_current_user)):
+async def billing_service(request: Request, auth: AuthSchema = Depends(get_current_user_no_tx)):
     tenant, owner = _email_identity(request)
-    # 账务查询只读原业务归属，不读取邮箱密钥，也不走邮件写入事务的提交路径。
-    return EmailService(auth.db, tenant, owner, "")
+    billing_owner = auth.billing_owner
+    # 账务查询不持 DB 写事务，只读原业务归属，避免事务内调用外部计费网关。
+    return EmailService(
+        auth.db,
+        tenant,
+        owner,
+        "",
+        billing_owner_type=billing_owner.owner_type,
+        billing_owner_id=billing_owner.owner_id,
+    )
 
 
-async def service(request: Request, auth: AuthSchema = Depends(get_current_user)):
+async def service(request: Request, auth: AuthSchema = Depends(get_current_user_no_tx)):
     tenant, owner = _email_identity(request)
+    billing_owner = auth.billing_owner
     async with async_db_session() as db:
         try:
-            yield EmailService(db, str(tenant), str(owner), encryption_key())
+            yield EmailService(
+                db,
+                str(tenant),
+                str(owner),
+                encryption_key(),
+                billing_owner_type=billing_owner.owner_type,
+                billing_owner_id=billing_owner.owner_id,
+            )
             await db.commit()
         except ValidationError as exc:
             await db.rollback()

@@ -96,8 +96,9 @@ class LiveKitEgressManager:
         room_name: str,
         call_id: str,
         oss_config: dict,
+        tenant_id: str | None = None,
     ) -> LiveKitEgressStartResult:
-        object_name = self.build_object_name(call_id)
+        object_name = self.build_object_name(call_id, tenant_id=tenant_id)
         payload = {
             "room_name": room_name,
             "audio_only": True,
@@ -126,11 +127,13 @@ class LiveKitEgressManager:
         track_role: str,
         participant_identity: str,
         oss_config: dict,
+        tenant_id: str | None = None,
     ) -> LiveKitEgressStartResult:
         object_name = self.build_participant_object_name(
             call_id=call_id,
             track_role=track_role,
             participant_identity=participant_identity,
+            tenant_id=tenant_id,
         )
         track_id = await self._resolve_participant_audio_track_id(
             room_name=room_name,
@@ -219,10 +222,12 @@ class LiveKitEgressManager:
         observation = await self.get_egress(egress_id)
         return observation.status if observation is not None else None
 
-    def build_object_name(self, call_id: str) -> str:
+    def build_object_name(self, call_id: str, *, tenant_id: str | None = None) -> str:
         suffix = self.file_type.lower()
         filename = f"{call_id}.{suffix}"
-        return f"{self.object_prefix}/{filename}" if self.object_prefix else filename
+        safe_tenant = self._safe_object_part(tenant_id) if tenant_id and str(tenant_id).strip() else ""
+        parts = [p for p in (self.object_prefix, safe_tenant, filename) if p]
+        return "/".join(parts)
 
     def build_participant_object_name(
         self,
@@ -230,14 +235,15 @@ class LiveKitEgressManager:
         call_id: str,
         track_role: str,
         participant_identity: str,
+        tenant_id: str | None = None,
     ) -> str:
         suffix = self.participant_file_type.lower()
         safe_role = self._safe_object_part(track_role)
         safe_identity = self._safe_object_part(participant_identity)
         filename = f"{safe_role}-{safe_identity}.{suffix}"
-        if self.object_prefix:
-            return f"{self.object_prefix}/tracks/{call_id}/{filename}"
-        return f"tracks/{call_id}/{filename}"
+        safe_tenant = self._safe_object_part(tenant_id) if tenant_id and str(tenant_id).strip() else ""
+        parts = [p for p in (self.object_prefix, safe_tenant, "tracks", call_id, filename) if p]
+        return "/".join(parts)
 
     async def _post_egress(
         self,

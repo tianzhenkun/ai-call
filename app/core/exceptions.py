@@ -64,6 +64,9 @@ def handle_exception(app: FastAPI) -> None:
     返回:
     - None
     """
+    from lingchen_sdk.fastapi import register_platform_exception_handlers
+
+    register_platform_exception_handlers(app, log_warning=log.warning)
 
     @app.exception_handler(CustomException)
     async def CustomExceptionHandler(request: Request, exc: CustomException) -> JSONResponse:

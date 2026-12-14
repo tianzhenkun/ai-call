@@ -106,6 +106,10 @@ class SipLineOut(SipLineSnapshot):
     health_status: LineHealthStatus
     health_message: str | None = None
     last_checked_at: datetime | None = None
+    managed_by: str = "PLATFORM"
+    trunk_scope: str = "TENANT_DEDICATED"
+    global_max_concurrency: int | None = None
+    readonly: bool = False
     created_at: datetime
     updated_at: datetime
 

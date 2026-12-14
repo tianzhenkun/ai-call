@@ -329,6 +329,7 @@ class AiCallService:
         await self._ensure_no_active_sip_outbound_for_callee(
             callee_phone_number_hash=callee_phone_number_hash,
             callee_phone_number_masked=callee_phone_number_masked,
+            tenant_id=tenant_id,
         )
 
         resolved_voice = await self._resolve_voice(
@@ -344,6 +345,7 @@ class AiCallService:
         participant_identity = f"sip-{resolved_call_id}"
         await self.record_service.create_sip_record(
             tenant_id=tenant_id,
+            created_by=user_id,
             call_id=resolved_call_id,
             business_type=business_type,
             business_id=business_id,
@@ -615,6 +617,7 @@ class AiCallService:
         created_by: int | None = None,
         created_by_name: str | None = None,
         module: str | None = None,
+        knowledge_tenant_shared: bool = False,
     ) -> dict:
         repository = self._ensure_prompt_repository()
         creation_key = values.get("creation_key")
@@ -656,19 +659,32 @@ class AiCallService:
         try:
             async with repository.db.begin_nested():
                 profile = await repository.create_prompt_profile(
-                    **values, tenant_id=tenant_id, creation_key=creation_key,
+                    **values,
+                    tenant_id=tenant_id,
+                    creation_key=creation_key,
                     lifecycle_status="READY" if ready else "DRAFT",
+                    created_by=created_by,
+                    updated_by=created_by,
                 )
                 if knowledge_item_ids:
                     from app.services.ai_call.knowledge import scene_knowledge_items
 
                     await scene_knowledge_items(
-                        repository.db, tenant_id=tenant_id, user_id=created_by, profile_id=profile.id,
-                        item_ids=knowledge_item_ids, commit=False,
+                        repository.db,
+                        tenant_id=tenant_id,
+                        user_id=created_by,
+                        profile_id=profile.id,
+                        item_ids=knowledge_item_ids,
+                        commit=False,
+                        tenant_shared=knowledge_tenant_shared,
                     )
                 if knowledge_hash is not None:
                     await self._check_prompt_knowledge_snapshot(
-                        tenant_id, profile.id, created_by, knowledge_hash,
+                        tenant_id,
+                        profile.id,
+                        created_by,
+                        knowledge_hash,
+                        tenant_shared=knowledge_tenant_shared,
                     )
                 if ready:
                     version = await self._append_prompt_profile_version(
@@ -694,6 +710,7 @@ class AiCallService:
         created_by: int | None = None,
         created_by_name: str | None = None,
         module: str | None = None,
+        knowledge_tenant_shared: bool = False,
     ) -> dict:
         repository = self._ensure_prompt_repository()
         expected_revision = values.get("expected_revision")
@@ -704,7 +721,11 @@ class AiCallService:
             raise CustomException(msg="场景编码不能修改", status_code=400)
         if knowledge_version_snapshot_hash is not None:
             await self._check_prompt_knowledge_snapshot(
-                tenant_id, profile_id, created_by, knowledge_version_snapshot_hash,
+                tenant_id,
+                profile_id,
+                created_by,
+                knowledge_version_snapshot_hash,
+                tenant_shared=knowledge_tenant_shared,
             )
         await self._ensure_prompt_profile_unique(
             repository,
@@ -729,6 +750,8 @@ class AiCallService:
                 existing.lifecycle_status = "READY" if ready else "DRAFT"
                 existing.edit_revision += 1
                 existing.updated_at = datetime.now(timezone.utc)
+                if created_by is not None:
+                    existing.updated_by = created_by
                 if create_version:
                     version = await self._append_prompt_profile_version(
                         repository, existing, creation_method="manual", created_by=created_by,
@@ -752,7 +775,13 @@ class AiCallService:
         return await self._saved_prompt_result(existing, outcome)
 
     async def _check_prompt_knowledge_snapshot(
-        self, tenant_id: str, profile_id: int, user_id: int | None, snapshot_hash: str,
+        self,
+        tenant_id: str,
+        profile_id: int,
+        user_id: int | None,
+        snapshot_hash: str,
+        *,
+        tenant_shared: bool = False,
     ) -> None:
         from app.services.ai_call.knowledge import (
             knowledge_version_snapshot_hash,
@@ -761,7 +790,10 @@ class AiCallService:
 
         current_versions = await load_current_ready_knowledge_versions(
             self._ensure_prompt_repository().db,
-            tenant_id=tenant_id, user_id=user_id, prompt_profile_id=profile_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            prompt_profile_id=profile_id,
+            tenant_shared=tenant_shared,
         )
         if not current_versions or knowledge_version_snapshot_hash(current_versions) != snapshot_hash:
             raise CustomException(
@@ -843,16 +875,37 @@ class AiCallService:
                                   data={"errorCode": "PROMPT_CREATION_NOT_FOUND"})
         return await self.get_prompt_profile(tenant_id=tenant_id, profile_id=profile.id)
 
-    async def create_prompt_profile_draft(self, *, tenant_id, values, created_by: int | None = None):
+    async def create_prompt_profile_draft(
+        self,
+        *,
+        tenant_id,
+        values,
+        created_by: int | None = None,
+        knowledge_tenant_shared: bool = False,
+    ):
         fields = module_values({key: value for key, value in values.items() if key != "knowledge_item_ids"})
         common = await self.get_prompt_common_config(tenant_id=tenant_id)
-        return await self.create_prompt_profile(tenant_id=tenant_id, module=values["module"], created_by=created_by, values={
-            "prompt_text": default_scene_prompt(common["content"]), "opening_message": "",
-            "name": values.get("name"), "creation_key": values.get("creation_key"),
-            "knowledge_item_ids": values.get("knowledge_item_ids"), **fields,
-        })
+        return await self.create_prompt_profile(
+            tenant_id=tenant_id,
+            module=values["module"],
+            created_by=created_by,
+            knowledge_tenant_shared=knowledge_tenant_shared,
+            values={
+                "prompt_text": default_scene_prompt(common["content"]), "opening_message": "",
+                "name": values.get("name"), "creation_key": values.get("creation_key"),
+                "knowledge_item_ids": values.get("knowledge_item_ids"), **fields,
+            },
+        )
 
-    async def save_prompt_profile_module(self, *, tenant_id, profile_id, values, created_by: int | None = None):
+    async def save_prompt_profile_module(
+        self,
+        *,
+        tenant_id,
+        profile_id,
+        values,
+        created_by: int | None = None,
+        knowledge_tenant_shared: bool = False,
+    ):
         profile = await self._editable_prompt_profile(tenant_id, profile_id, for_update=True)
         self._check_prompt_revision(profile, values.get("expected_revision"))
         if "name" in values or "creation_key" in values:
@@ -864,6 +917,7 @@ class AiCallService:
         return await self.update_prompt_profile(
             tenant_id=tenant_id, profile_id=profile_id, module=values["module"],
             knowledge_version_snapshot_hash=knowledge_hash, created_by=created_by,
+            knowledge_tenant_shared=knowledge_tenant_shared,
             values={**saved, **fields, "expected_revision": values.get("expected_revision")},
         )
 
@@ -2764,11 +2818,13 @@ class AiCallService:
         *,
         callee_phone_number_hash: str,
         callee_phone_number_masked: str,
+        tenant_id: str | None = None,
     ) -> None:
         if self.record_service is None:
             return
         active_record = await self.record_service.get_active_sip_record_by_callee_hash(
             callee_phone_number_hash,
+            tenant_id=tenant_id,
         )
         if active_record is None:
             return

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select
@@ -30,9 +30,21 @@ QUERY_PATH = f"{ADMISSION_PATH}/query"
 _SCOPE_KEYS = ("tenantId", "ownerType", "ownerId", "productCode", "scenarioCode", "meterItemCode")
 
 
-def prepare_call_admission(session, *, tenant_id, owner_id, attempt_id, call_id, now):
+def prepare_call_admission(
+    session,
+    *,
+    tenant_id,
+    owner_id,
+    attempt_id,
+    call_id,
+    now,
+    owner_type=CREDIT_OWNER_TYPE,
+):
     session.add(ReachCreditUsageOutboxModel(
-        tenant_id=tenant_id, owner_id=owner_id, product_code=CREDIT_PRODUCT_CODE,
+        tenant_id=tenant_id,
+        owner_type=(owner_type or CREDIT_OWNER_TYPE).strip().upper(),
+        owner_id=owner_id,
+        product_code=CREDIT_PRODUCT_CODE,
         scenario_code=CREDIT_SCENARIO_CODE, meter_item_code=CREDIT_METER_ITEM_CODE,
         source_id=call_id, idempotency_key=f"reach:call:{attempt_id}", quantity=Decimal(0),
         occurred_at=now, payload_json=_json_body({"attemptId": str(attempt_id), "callId": call_id}),
@@ -43,8 +55,20 @@ def prepare_call_admission(session, *, tenant_id, owner_id, attempt_id, call_id,
 
 
 def _scope(event):
+    billing_tenant_id = event.tenant_id
+    raw_admission = getattr(event, "admission_json", None)
+    if isinstance(raw_admission, str) and "billingTenantId" in raw_admission:
+        try:
+            parsed = json.loads(raw_admission)
+            override = str(parsed.get("billingTenantId") or "").strip() if isinstance(parsed, dict) else ""
+            if override:
+                billing_tenant_id = override
+        except (ValueError, TypeError):
+            pass
     return {
-        "tenantId": event.tenant_id, "ownerType": CREDIT_OWNER_TYPE, "ownerId": event.owner_id,
+        "tenantId": billing_tenant_id,
+        "ownerType": (getattr(event, "owner_type", None) or CREDIT_OWNER_TYPE).strip().upper(),
+        "ownerId": event.owner_id,
         "productCode": event.product_code, "scenarioCode": event.scenario_code,
         "meterItemCode": event.meter_item_code,
     }
@@ -123,7 +147,7 @@ async def _pause_call_task(session, call_id, reason):
         AiCallOutboundTargetModel.tenant_id == attempt.tenant_id,
         AiCallOutboundTargetModel.id == attempt.target_id,
     ))
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if target is not None and target.exception_batch_id is not None:
         batch = await session.get(AiCallOutboundExceptionBatchModel, target.exception_batch_id, with_for_update=True)
         if batch is not None and batch.status == "RUNNING":
@@ -134,7 +158,7 @@ async def _pause_call_task(session, call_id, reason):
 
 async def restore_credit_blocked_target(session, *, task, target, attempt, now):
     """准入失败尚未拨号的号码保留在原队列，用户继续后再创建新的尝试。"""
-    if attempt.dialer_type not in {"sip", "owner_runtime"} or task.status in {"STOPPING", "STOPPED", "CANCELLED", "FAILED"}:
+    if getattr(attempt, "dialer_type", None) not in {"sip", "owner_runtime"} or task.status in {"STOPPING", "STOPPED", "CANCELLED", "FAILED"}:
         return False
     event = await session.scalar(select(ReachCreditUsageOutboxModel).where(
         ReachCreditUsageOutboxModel.tenant_id == attempt.tenant_id,
@@ -151,7 +175,10 @@ async def restore_credit_blocked_target(session, *, task, target, attempt, now):
 async def require_call_admission(session_factory, *, call_id: str, client: CreditMeteringClient):
     """调用方已有持久化 attempt；失败时本次不拨号，并暂停对应任务或补呼批次。"""
     from app.api.v1.ai_call.model import AiCallRecordModel
-    from app.api.v1.ai_call.outbound.rule_task_model import AiCallOutboundAttemptModel, AiCallOutboundTaskModel
+    from app.api.v1.ai_call.outbound.rule_task_model import (
+        AiCallOutboundAttemptModel,
+        AiCallOutboundTaskModel,
+    )
 
     previously_requested = False
     try:
@@ -164,6 +191,7 @@ async def require_call_admission(session_factory, *, call_id: str, client: Credi
             if attempt is None or attempt.ended_at is not None:
                 raise CreditAdmissionDenied("ATTEMPT_NOT_ACTIVE", "通话尝试不存在或已经结束")
             event = await session.scalar(select(ReachCreditUsageOutboxModel).where(
+                ReachCreditUsageOutboxModel.tenant_id == attempt.tenant_id,
                 ReachCreditUsageOutboxModel.source_id == call_id,
             ).with_for_update())
             if event is None or event.admission_json is None:
@@ -196,6 +224,7 @@ async def require_call_admission(session_factory, *, call_id: str, client: Credi
             ):
                 raise CreditAdmissionDenied("ATTEMPT_STOPPED", "准入期间通话已请求结束")
             event = await session.scalar(select(ReachCreditUsageOutboxModel).where(
+                ReachCreditUsageOutboxModel.tenant_id == attempt.tenant_id,
                 ReachCreditUsageOutboxModel.source_id == call_id,
             ).with_for_update())
             admission = json.loads(event.admission_json)
@@ -360,23 +389,54 @@ async def dispatch_postpaid_completion(client, payload, admission_json):
 
 
 async def reconcile_postpaid_adjustments(session, *, client, tenant_id, owner_id):
-    """继续任务前核对原单；这里只查询，调整仍由平台有权限的操作人执行。"""
-    events = await session.stream_scalars(select(ReachCreditUsageOutboxModel).where(
-        ReachCreditUsageOutboxModel.tenant_id == tenant_id,
-        ReachCreditUsageOutboxModel.owner_id == owner_id,
-        ReachCreditUsageOutboxModel.scenario_code == CREDIT_SCENARIO_CODE,
-        ReachCreditUsageOutboxModel.status == "adjustment",
-        ReachCreditUsageOutboxModel.admission_json.is_not(None),
-    ).order_by(ReachCreditUsageOutboxModel.id).with_for_update().execution_options(yield_per=100))
-    async for event in events:
-        admission = json.loads(event.admission_json)
+    """继续任务前核对原单；严格先无锁读取快照 -> 锁外执行外部 HTTP -> 短锁写回结果，避免持行锁跨 I/O。"""
+    rows = (
+        await session.scalars(
+            select(ReachCreditUsageOutboxModel)
+            .where(
+                ReachCreditUsageOutboxModel.tenant_id == tenant_id,
+                ReachCreditUsageOutboxModel.owner_id == owner_id,
+                ReachCreditUsageOutboxModel.scenario_code == CREDIT_SCENARIO_CODE,
+                ReachCreditUsageOutboxModel.status == "adjustment",
+                ReachCreditUsageOutboxModel.admission_json.is_not(None),
+            )
+            .order_by(ReachCreditUsageOutboxModel.id)
+        )
+    ).all()
+    if not rows:
+        return
+    snapshots = [
+        (event.id, {**_scope(event), "sourceId": event.source_id}, event.admission_json)
+        for event in rows
+    ]
+    # 释放 SQLAlchemy autobegin 隐式只读事务，避免在外部 HTTP 核对期间占住数据库连接
+    if session.in_transaction():
+        await session.rollback()
+    updates: list[tuple[int, str, str | None, str]] = []
+    for event_id, payload, raw_admission in snapshots:
+        admission = json.loads(raw_admission)
         admission["adjustmentQueryOnly"] = True
         status, error, _, admission_json = await dispatch_postpaid_completion(
-            client, {**_scope(event), "sourceId": event.source_id}, _json_body(admission),
+            client, payload, _json_body(admission),
         )
+        updates.append((event_id, status, error, admission_json))
+
+    now = datetime.now(UTC)
+    for event_id, status, error, admission_json in updates:
+        event = await session.scalar(
+            select(ReachCreditUsageOutboxModel)
+            .where(
+                ReachCreditUsageOutboxModel.id == event_id,
+                ReachCreditUsageOutboxModel.tenant_id == tenant_id,
+                ReachCreditUsageOutboxModel.status == "adjustment",
+            )
+            .with_for_update()
+        )
+        if event is None:
+            continue
         event.status, event.admission_json, event.last_error = status, admission_json, error
-        event.updated_at = datetime.now(timezone.utc)
-        event.next_attempt_at = event.updated_at + timedelta(seconds=30) if status == "adjustment" else None
+        event.updated_at = now
+        event.next_attempt_at = now + timedelta(seconds=30) if status == "adjustment" else None
     await session.flush()
 
 
@@ -389,7 +449,7 @@ def freeze_postpaid_completion(event):
             **_scope(event), "admissionId": receipt.get("admissionId") or receipt["id"],
             "idempotencyKey": event.idempotency_key, "outcome": "CHARGE" if charge else "NO_CHARGE",
             **({"quantity": _decimal_string(event.quantity), "occurredAt": round(
-                event.occurred_at.replace(tzinfo=timezone.utc).timestamp() * 1000
+                event.occurred_at.replace(tzinfo=UTC).timestamp() * 1000
                 if event.occurred_at.tzinfo is None else event.occurred_at.timestamp() * 1000
             )} if charge else {"reason": admission["billingState"]}),
         }

@@ -134,6 +134,7 @@ def select_runtime_provider(
         and bool(entries.strip())
         and bool(
             getattr(settings, "AI_CALL_OUTBOUND_LINPHONE_TEST_ENABLED", False)
+            or getattr(settings, "AI_CALL_SIP_OUTBOUND_ENABLED", False)
         )
         and bool(allowed_callee or allowed_callee_prefixes)
         and str(getattr(settings, "DATABASE_TYPE", "")) == "postgres"

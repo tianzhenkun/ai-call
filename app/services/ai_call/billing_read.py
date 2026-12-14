@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated
@@ -108,6 +109,38 @@ def get_billing_client():
     return CreditMeteringClient.from_settings()
 
 
+@dataclass(frozen=True, slots=True)
+class BillingEventSnapshot:
+    tenant_id: str
+    owner_type: str | None
+    owner_id: str
+    product_code: str
+    scenario_code: str
+    meter_item_code: str
+    source_id: str
+    status: str
+    admission_json: str | None
+
+
+def snapshot_billing_event(
+    event: ReachCreditUsageOutboxModel | BillingEventSnapshot | None,
+) -> BillingEventSnapshot | None:
+    """在释放只读事务前把 ORM 投递箱行转为纯值快照，避免 AsyncSession.rollback() 后属性过期触发 MissingGreenlet。"""
+    if event is None or isinstance(event, BillingEventSnapshot):
+        return event
+    return BillingEventSnapshot(
+        tenant_id=event.tenant_id,
+        owner_type=getattr(event, "owner_type", None),
+        owner_id=event.owner_id,
+        product_code=event.product_code,
+        scenario_code=event.scenario_code,
+        meter_item_code=event.meter_item_code,
+        source_id=event.source_id,
+        status=event.status,
+        admission_json=event.admission_json,
+    )
+
+
 def call_event_join(attempt):
     event = ReachCreditUsageOutboxModel
     return and_(
@@ -193,11 +226,14 @@ async def query_call_billing(db, *, tenant_id, user_id, call_ids, client):
     owned_ids = AiCallRecordRepository._record_filters(
         select(record.id), tenant_id=tenant_id, user_id=user_id,
     ).where(record.call_id.in_(call_ids)).correlate(None)
-    assigned_ids = AiCallRecordRepository._assigned_follow_up_record_ids(
-        tenant_id=tenant_id, user_id=user_id,
-    ).where(record.call_id.in_(call_ids)).correlate(None)
-    # 费用查询沿用通话详情的本人或已获派坐席读取权限，两次读取均重新应用该条件。
-    readable = record.id.in_(owned_ids.union(assigned_ids))
+    if user_id is None:
+        readable = record.id.in_(owned_ids)
+    else:
+        assigned_ids = AiCallRecordRepository._assigned_follow_up_record_ids(
+            tenant_id=tenant_id, user_id=user_id,
+        ).where(record.call_id.in_(call_ids)).correlate(None)
+        # 费用查询沿用通话详情的本人或已获派坐席读取权限，两次读取均重新应用该条件。
+        readable = record.id.in_(owned_ids.union(assigned_ids))
     owned = set(await db.scalars(select(record.call_id).where(readable, record.call_id.in_(call_ids))))
     if owned != set(call_ids):
         raise CustomException(msg="通话记录不存在或无权访问", status_code=404)
@@ -212,13 +248,18 @@ async def query_call_billing(db, *, tenant_id, user_id, call_ids, client):
     if {row[0] for row in rows} != set(call_ids):
         raise CustomException(msg="通话记录不存在或无权访问", status_code=404)
     # 回拨可能按原外呼任务授权，但不能借用原通话的费用；历史 SIP 缺凭证须待核实。
-    entries = [(results[call_id], event_row) for call_id, entry_type, attempt_row, event_row in rows
-               if event_row is not None or (attempt_row is None and entry_type == "sip_outbound") or (
-                   attempt_row is not None and attempt_row.call_id == call_id
-                   and attempt_row.test_scenario is None
-                   and (attempt_row.dialer_type in {"sip", "owner_runtime"}
-                        or (attempt_row.dialer_type is None and entry_type == "sip_outbound"))
-               )]
+    entries = [
+        (results[call_id], snapshot_billing_event(event_row))
+        for call_id, entry_type, attempt_row, event_row in rows
+        if event_row is not None or (attempt_row is None and entry_type == "sip_outbound") or (
+            attempt_row is not None and attempt_row.call_id == call_id
+            and attempt_row.test_scenario is None
+            and (attempt_row.dialer_type in {"sip", "owner_runtime"}
+                 or (attempt_row.dialer_type is None and entry_type == "sip_outbound"))
+        )
+    ]
+    if db.in_transaction():
+        await db.rollback()
     await add_billing_entries(entries, client=client)
     return results
 
@@ -226,7 +267,7 @@ async def query_call_billing(db, *, tenant_id, user_id, call_ids, client):
 def _email_query(service):
     event = ReachCreditUsageOutboxModel
     return service.query(Message).add_columns(event).outerjoin(event, and_(
-        event.tenant_id == Message.tenant_id, event.owner_id == Message.owner_id,
+        event.tenant_id == Message.tenant_id,
         event.product_code == CREDIT_PRODUCT_CODE, event.scenario_code == EMAIL_SCENARIO_CODE,
         event.meter_item_code == EMAIL_METER_ITEM_CODE, event.source_id == Message.id,
         event.idempotency_key == literal("reach:email:") + Message.id,
@@ -252,7 +293,10 @@ async def _add_email_pages(db, query, result_for, *, client):
         if not rows:
             break
         cursor = rows[-1][0].id
-        await add_billing_entries([(result_for(message), event) for message, event in rows], client=client)
+        page_entries = [(result_for(message), snapshot_billing_event(event)) for message, event in rows]
+        if db.in_transaction():
+            await db.rollback()
+        await add_billing_entries(page_entries, client=client)
 
 
 async def query_email_task_billing(service, *, task_ids, client):
@@ -274,7 +318,10 @@ async def query_email_message_billing(service, *, message_ids, client):
         raise CustomException(msg="邮件不存在或无权访问", status_code=404)
     results = {message_id: BillingSummary() for message_id in message_ids}
     rows = (await service.db.execute(email_outbound_activity_query(service).where(Message.id.in_(message_ids)))).all()
-    await add_billing_entries([(results[message.id], event) for message, event in rows], client=client)
+    entries = [(results[message.id], snapshot_billing_event(event)) for message, event in rows]
+    if service.db.in_transaction():
+        await service.db.rollback()
+    await add_billing_entries(entries, client=client)
     return results
 
 

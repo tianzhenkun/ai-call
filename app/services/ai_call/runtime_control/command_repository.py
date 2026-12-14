@@ -92,6 +92,7 @@ class StartCallIntent:
     callee_phone_number: str | None = None
     callee_phone_number_masked: str | None = None
     callee_phone_number_hash: str | None = None
+    created_by: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,6 +330,7 @@ class RuntimeCommandRepository:
         record = AiCallRecordModel(
             id=self._id_generator(),
             tenant_id=request.tenant_id,
+            created_by=request.created_by,
             call_id=call_id,
             business_type=request.business_type,
             business_id=request.business_id,

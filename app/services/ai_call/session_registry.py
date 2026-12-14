@@ -114,6 +114,7 @@ class KnowledgeRuntimeContext:
     positioning: str = ""
     product_choices: tuple[str, ...] = ()
     selected_product: str = ""
+    tenant_shared: bool = False
 
 
 @dataclass(slots=True)

@@ -14,6 +14,8 @@ from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.ai_call.model import AiCallEventModel, AiCallRecordModel
+from app.services.ai_call.exceptions import AiCallError
+from app.services.ai_call.prompt_config import validate_business_params
 from app.services.ai_call.realtime_model import OMNI_REALTIME_MODELS
 from app.services.ai_call.runtime_control.models import (
     AiCallRuntimeCommandModel,
@@ -243,20 +245,28 @@ class DispatcherOwnerRepository:
             line = await self._lock_sip_line(tenant_id, line_id)
             if line is None or line.deleted or not line.enabled or line.max_concurrency <= 0:
                 return None
+            is_shared_line = getattr(line, "trunk_scope", None) == "PLATFORM_SHARED"
+            res_conditions = [
+                AiCallSipLineReservationModel.line_id == line_id,
+                AiCallSipLineReservationModel.status.in_({
+                    "RESERVED",
+                    "ACTIVE",
+                    "RECONCILE_REQUIRED",
+                }),
+            ]
+            if not is_shared_line:
+                res_conditions.insert(0, AiCallSipLineReservationModel.tenant_id == tenant_id)
             active_reservation_count = await self._session.scalar(
                 select(func.count())
                 .select_from(AiCallSipLineReservationModel)
-                .where(
-                    AiCallSipLineReservationModel.tenant_id == tenant_id,
-                    AiCallSipLineReservationModel.line_id == line_id,
-                    AiCallSipLineReservationModel.status.in_({
-                        "RESERVED",
-                        "ACTIVE",
-                        "RECONCILE_REQUIRED",
-                    }),
-                )
+                .where(*res_conditions)
             )
-            if active_reservation_count >= line.max_concurrency:
+            effective_limit = (
+                line.global_max_concurrency
+                if is_shared_line and getattr(line, "global_max_concurrency", None) is not None
+                else line.max_concurrency
+            )
+            if active_reservation_count >= effective_limit:
                 return None
 
         for worker_id in candidate_ids:
@@ -409,8 +419,11 @@ class DispatcherOwnerRepository:
         return await self._session.scalar(
             select(AiCallSipLineModel)
             .where(
-                AiCallSipLineModel.tenant_id == tenant_id,
                 AiCallSipLineModel.id == line_id,
+                or_(
+                    AiCallSipLineModel.tenant_id == tenant_id,
+                    AiCallSipLineModel.trunk_scope == "PLATFORM_SHARED",
+                ),
             )
             .with_for_update()
         )
@@ -1189,11 +1202,20 @@ def parse_outbound_start_refs(payload_json: str | None) -> OutboundStartRefs | N
         return None
     business_params = payload.get("business_params")
     if business_params is not None:
-        if not isinstance(business_params, dict) or set(business_params) != {
-            "customerName"
-        }:
+        if not isinstance(business_params, dict):
             return None
-        if not isinstance(business_params["customerName"], str):
+        if any(
+            not isinstance(key, str) or not key.strip()
+            for key in business_params
+        ):
+            return None
+        if "customerName" in business_params and not isinstance(
+            business_params["customerName"], str
+        ):
+            return None
+        try:
+            validate_business_params(business_params)
+        except AiCallError:
             return None
     prompt_snapshot = payload.get("prompt_snapshot")
     if prompt_snapshot is not None and not isinstance(prompt_snapshot, dict):

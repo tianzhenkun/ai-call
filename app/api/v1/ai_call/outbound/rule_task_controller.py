@@ -14,8 +14,13 @@ from app.api.v1.system.auth.schema import AuthSchema
 from app.common.response import ResponseSchema, SuccessResponse, TableResponse
 from app.config.setting import settings
 from app.core.database import async_db_session
-from app.core.dependencies import get_ai_call_manager, get_current_user
+from app.core.dependencies import (
+    get_ai_call_manager,
+    get_current_user,
+    get_current_user_no_tx,
+)
 from app.core.exceptions import CustomException
+from lingchen_sdk.auth import AssetWritePolicy
 from app.services.ai_call.credit_metering import CreditMeteringClient
 from app.services.ai_call.livekit_room import LiveKitRoomManager
 from app.services.ai_call.runtime_control.bootstrap_service import RuntimeBootstrapService
@@ -76,14 +81,97 @@ async def _get_owned_task_auth(
     auth: Annotated[AuthSchema, Depends(get_current_user)],
 ) -> AuthSchema:
     tenant_id, user_id = _identity(auth)
-    task_id = await auth.db.scalar(select(AiCallOutboundTaskModel.id).where(
-        AiCallOutboundTaskModel.tenant_id == tenant_id,
-        AiCallOutboundTaskModel.id == task_id,
-        AiCallOutboundTaskModel.created_by == user_id,
-    ))
-    if task_id is None:
+    owner_id = await auth.db.scalar(
+        select(AiCallOutboundTaskModel.created_by).where(
+            AiCallOutboundTaskModel.tenant_id == tenant_id,
+            AiCallOutboundTaskModel.id == task_id,
+        )
+    )
+    if owner_id is None:
+        raise CustomException(msg="外呼任务不存在", status_code=404)
+    if owner_id != user_id and not auth.is_tenant_scope("reach:task"):
         raise CustomException(msg="外呼任务不存在", status_code=404)
     return auth
+
+
+async def _get_owned_task_auth_no_tx(
+    task_id: Annotated[int, Path(gt=0)],
+    auth: Annotated[AuthSchema, Depends(get_current_user_no_tx)],
+) -> AuthSchema:
+    tenant_id, user_id = _identity(auth)
+    owner_id = await auth.db.scalar(
+        select(AiCallOutboundTaskModel.created_by).where(
+            AiCallOutboundTaskModel.tenant_id == tenant_id,
+            AiCallOutboundTaskModel.id == task_id,
+        )
+    )
+    if owner_id is None:
+        raise CustomException(msg="外呼任务不存在", status_code=404)
+    if owner_id != user_id and not auth.is_tenant_scope("reach:task"):
+        raise CustomException(msg="外呼任务不存在", status_code=404)
+    return auth
+
+
+async def _get_writable_task_auth(
+    task_id: Annotated[int, Path(gt=0)],
+    auth: Annotated[AuthSchema, Depends(get_current_user)],
+) -> AuthSchema:
+    tenant_id, user_id = _identity(auth)
+    owner_id = await auth.db.scalar(
+        select(AiCallOutboundTaskModel.created_by).where(
+            AiCallOutboundTaskModel.tenant_id == tenant_id,
+            AiCallOutboundTaskModel.id == task_id,
+        )
+    )
+    if owner_id is None:
+        raise CustomException(msg="外呼任务不存在", status_code=404)
+    if owner_id != user_id and not auth.is_tenant_scope("reach:task"):
+        raise CustomException(msg="外呼任务不存在", status_code=404)
+    auth.assert_writable(
+        owner_id,
+        policy=AssetWritePolicy.PERSONAL_WORKFLOW,
+        resource_code="reach:task",
+        action="操作",
+        resource_label="外呼任务",
+    )
+    return auth
+
+
+async def _get_writable_task_auth_no_tx(
+    task_id: Annotated[int, Path(gt=0)],
+    auth: Annotated[AuthSchema, Depends(get_current_user_no_tx)],
+) -> AuthSchema:
+    tenant_id, user_id = _identity(auth)
+    owner_id = await auth.db.scalar(
+        select(AiCallOutboundTaskModel.created_by).where(
+            AiCallOutboundTaskModel.tenant_id == tenant_id,
+            AiCallOutboundTaskModel.id == task_id,
+        )
+    )
+    if owner_id is None:
+        raise CustomException(msg="外呼任务不存在", status_code=404)
+    if owner_id != user_id and not auth.is_tenant_scope("reach:task"):
+        raise CustomException(msg="外呼任务不存在", status_code=404)
+    auth.assert_writable(
+        owner_id,
+        policy=AssetWritePolicy.PERSONAL_WORKFLOW,
+        resource_code="reach:task",
+        action="操作",
+        resource_label="外呼任务",
+    )
+    return auth
+
+
+def _require_shared_rule_writer(auth: AuthSchema, *, action: str = "修改") -> None:
+    if not settings.JWT_ENABLE:
+        return
+    if auth.is_tenant_admin:
+        return
+    raise CustomException(
+        msg=f"仅企业管理员可{action}外呼规则与异常策略",
+        code=10403,
+        status_code=403,
+    )
 
 
 @OutboundRuleTaskRouter.get(
@@ -149,6 +237,7 @@ async def update_exception_policy_controller(
         Depends(get_outbound_exception_service),
     ],
 ) -> JSONResponse:
+    _require_shared_rule_writer(auth, action="修改")
     tenant_id, user_id = _identity(auth)
     result = await service.update_policy(auth.db, tenant_id, user_id, category, request)
     await auth.db.commit()
@@ -212,9 +301,13 @@ async def export_exception_targets_controller(
 )
 async def resume_exception_batch_controller(
     batch_id: Annotated[int, Path()],
-    auth: Annotated[AuthSchema, Depends(get_ai_call_manager)],
+    auth: Annotated[AuthSchema, Depends(get_current_user_no_tx)],
     service: Annotated[OutboundExceptionService, Depends(get_outbound_exception_service)],
 ) -> JSONResponse:
+    if settings.JWT_ENABLE and not ((auth.user and auth.user.is_superuser) or auth.is_tenant_admin):
+        allowed = {"ai_call:agent:manage", "ai_call:agent:tenant_manage", "*:*:*"}
+        if auth.permissions.isdisjoint(allowed):
+            raise CustomException(msg="无权限操作", code=10403, status_code=403)
     tenant_id, user_id = _identity(auth)
     result = await service.resume_batch(auth.db, tenant_id, batch_id, user_id=user_id)
     await auth.db.commit()
@@ -279,6 +372,7 @@ async def create_rule_controller(
         Depends(get_outbound_rule_task_service),
     ],
 ) -> JSONResponse:
+    _require_shared_rule_writer(auth, action="创建")
     tenant_id, user_id = _identity(auth)
     rule = await service.create_rule(auth.db, tenant_id, user_id, request)
     await auth.db.commit()
@@ -299,6 +393,7 @@ async def update_rule_controller(
         Depends(get_outbound_rule_task_service),
     ],
 ) -> JSONResponse:
+    _require_shared_rule_writer(auth, action="修改")
     tenant_id, user_id = _identity(auth)
     rule = await service.update_rule(auth.db, tenant_id, user_id, rule_id, request)
     await auth.db.commit()
@@ -317,6 +412,7 @@ async def delete_rule_controller(
         Depends(get_outbound_rule_task_service),
     ],
 ) -> JSONResponse:
+    _require_shared_rule_writer(auth, action="删除")
     tenant_id, user_id = _identity(auth)
     await service.delete_rule(auth.db, tenant_id, user_id, rule_id)
     await auth.db.commit()
@@ -362,12 +458,20 @@ async def list_tasks_controller(
     begin_time: Annotated[str | None, Query(alias="beginTime")] = None,
     end_time: Annotated[str | None, Query(alias="endTime")] = None,
     scene_code: Annotated[str | None, Query(alias="sceneCode")] = None,
+    owner_user_id: Annotated[int | None, Query(alias="ownerUserId", gt=0)] = None,
 ) -> JSONResponse:
     tenant_id, user_id = _identity(auth)
+    effective_user_id: int | None
+    if auth.is_tenant_scope("reach:task"):
+        effective_user_id = owner_user_id
+    else:
+        if owner_user_id is not None and owner_user_id != user_id:
+            return TableResponse(rows=[], total=0, msg="查询成功")
+        effective_user_id = user_id
     rows, total = await service.list_tasks(
         auth.db,
         tenant_id,
-        user_id=user_id,
+        user_id=effective_user_id,
         page_num=page_num,
         page_size=page_size,
         task_name=task_name,
@@ -386,7 +490,7 @@ async def list_tasks_controller(
 )
 async def create_task_controller(
     request: CreateTaskRequest,
-    auth: Annotated[AuthSchema, Depends(get_current_user)],
+    auth: Annotated[AuthSchema, Depends(get_current_user_no_tx)],
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
     service: Annotated[
         OutboundRuleTaskService,
@@ -395,6 +499,11 @@ async def create_task_controller(
 ) -> JSONResponse:
     tenant_id, user_id = _identity(auth)
     user_name = auth.user.nick_name if auth.user else None
+    billing_owner = auth.billing_owner
+    knowledge_tenant_shared = bool(
+        auth.data_view is not None
+        and auth.is_tenant_scope("reach:knowledge", respect_global_self_view=False)
+    )
     task, _ = await service.create_task(
         auth.db,
         tenant_id,
@@ -402,6 +511,9 @@ async def create_task_controller(
         user_name,
         idempotency_key,
         request,
+        billing_owner_type=billing_owner.owner_type,
+        billing_owner_id=billing_owner.owner_id,
+        knowledge_tenant_shared=knowledge_tenant_shared,
     )
     await auth.db.commit()
     return SuccessResponse(
@@ -437,7 +549,7 @@ async def get_task_controller(
 )
 async def get_task_billing_controller(
     task_id: Annotated[int, Path(gt=0)],
-    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
+    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth_no_tx)],
     service: Annotated[
         OutboundRuleTaskService,
         Depends(get_outbound_rule_task_service),
@@ -458,7 +570,7 @@ async def get_task_billing_controller(
 async def create_task_browser_token_controller(
     task_id: Annotated[int, Path(gt=0)],
     call_id: str,
-    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
+    auth: Annotated[AuthSchema, Depends(_get_writable_task_auth)],
     service: Annotated[OutboundRuleTaskService, Depends(get_outbound_rule_task_service)],
 ) -> JSONResponse:
     tenant_id, _ = _identity(auth)
@@ -506,7 +618,7 @@ async def create_task_browser_token_controller(
 async def update_task_schedule_controller(
     task_id: Annotated[int, Path(gt=0)],
     request: UpdateTaskScheduleRequest,
-    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
+    auth: Annotated[AuthSchema, Depends(_get_writable_task_auth)],
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
     service: Annotated[
         OutboundRuleTaskService,
@@ -541,7 +653,7 @@ async def _run_task_action(
 )
 async def pause_task_controller(
     task_id: Annotated[int, Path(gt=0)],
-    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
+    auth: Annotated[AuthSchema, Depends(_get_writable_task_auth)],
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
     service: Annotated[
         OutboundRuleTaskService,
@@ -558,7 +670,7 @@ async def pause_task_controller(
 )
 async def resume_task_controller(
     task_id: Annotated[int, Path(gt=0)],
-    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
+    auth: Annotated[AuthSchema, Depends(_get_writable_task_auth_no_tx)],
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
     service: Annotated[
         OutboundRuleTaskService,
@@ -575,7 +687,7 @@ async def resume_task_controller(
 )
 async def stop_task_controller(
     task_id: Annotated[int, Path(gt=0)],
-    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
+    auth: Annotated[AuthSchema, Depends(_get_writable_task_auth)],
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
     service: Annotated[
         OutboundRuleTaskService,
@@ -592,7 +704,7 @@ async def stop_task_controller(
 )
 async def cancel_task_controller(
     task_id: Annotated[int, Path(gt=0)],
-    auth: Annotated[AuthSchema, Depends(_get_owned_task_auth)],
+    auth: Annotated[AuthSchema, Depends(_get_writable_task_auth)],
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
     service: Annotated[
         OutboundRuleTaskService,

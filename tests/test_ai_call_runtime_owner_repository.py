@@ -95,6 +95,15 @@ def test_outbound_start_refs_accept_only_canonical_positive_identifiers() -> Non
     assert parse_outbound_start_refs(
         json.dumps({**payload, "prompt_snapshot": {"id": "prompt-1"}})
     ) == OutboundStartRefs(task_id=11, target_id=12, attempt_id=13, line_id=14)
+    for valid_business_params in (
+        {},
+        {"customerName": "刘先生"},
+        {"customerName": "刘先生", "name": "刘先生"},
+        {"company": "灵宸科技", "product": "Mine GEO"},
+    ):
+        assert parse_outbound_start_refs(
+            json.dumps({**payload, "business_params": valid_business_params})
+        ) == OutboundStartRefs(task_id=11, target_id=12, attempt_id=13, line_id=14)
 
     invalid_payloads = [
         {**payload, "attempt_id": True},
@@ -104,6 +113,11 @@ def test_outbound_start_refs_accept_only_canonical_positive_identifiers() -> Non
         {**payload, "attempt_no": 0},
         {**payload, "line_id": "0"},
         {**payload, "prompt_snapshot": "invalid"},
+        {**payload, "business_params": "invalid"},
+        {**payload, "business_params": {"": "刘先生"}},
+        {**payload, "business_params": {"customerName": 123}},
+        {**payload, "business_params": {"apiKey": "secret"}},
+        {**payload, "business_params": {"note": "x" * 9000}},
         {key: value for key, value in payload.items() if key != "target_id"},
         {**payload, "unexpected": "value"},
     ]
