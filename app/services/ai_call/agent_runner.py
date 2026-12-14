@@ -14,6 +14,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, Protocol
 
+from app.services.ai_call.agent_startup import AgentStartupError, initialize_sip_model
 from app.services.ai_call.audio_bridge import PcmAudioBridge, PcmAudioFrame
 from app.services.ai_call.call_end_decision_service import (
     CallEndDecision,
@@ -67,6 +68,8 @@ from app.services.ai_call.transcript_trust import (
 
 
 class RealtimeProviderProtocol(Protocol):
+    def is_session_open(self) -> bool: ...
+
     async def connect(self) -> None: ...
 
     async def update_session(self, config: QwenRealtimeSessionConfig) -> None: ...
@@ -1063,18 +1066,23 @@ class RealtimeCallAgentRunner:
         session_config = self._session_config(session)
         if session_config.vad_type == "smart_turn" and not self.qwen_smart_turn_eval:
             raise ValueError("smart_turn 需要显式启用验证 Runner，不能仅更改 vad_type")
-        provider = self.provider_factory(session)
-        self._providers[session.call_id] = provider
         state = self._provider_transport_state(session.call_id)
+        state["providerCreatedAt"] = self._utcnow_text()
+        if self._is_sip_participant(session):
+            provider = await initialize_sip_model(
+                session.call_id, lambda: self.provider_factory(session), session_config,
+                lambda: state.update(providerConnectedAt=self._utcnow_text()),
+            )
+            self._providers[session.call_id] = provider
+        else:
+            provider = self.provider_factory(session)
+            self._providers[session.call_id] = provider
+            await provider.connect()
+            state["providerConnectedAt"] = self._utcnow_text()
+            await provider.update_session(session_config)
         state.update({
             "providerClass": f"{type(provider).__module__}.{type(provider).__name__}",
             "providerModel": getattr(provider, "model", None),
-            "providerCreatedAt": self._utcnow_text(),
-        })
-        await provider.connect()
-        state["providerConnectedAt"] = self._utcnow_text()
-        await provider.update_session(session_config)
-        state.update({
             "providerSessionUpdatedAt": self._utcnow_text(),
             "sessionVoice": session_config.voice,
             "sessionVadType": session_config.vad_type,
@@ -1094,10 +1102,23 @@ class RealtimeCallAgentRunner:
             self._consume_provider_events(session.call_id, provider)
         )
         if self.audio_transport is not None:
-            await self.audio_transport.start(session)
+            try:
+                await self.audio_transport.start(session)
+            except Exception as exc:
+                if not self._is_sip_participant(session):
+                    raise
+                raise AgentStartupError("AI_MEDIA_FAILED") from exc
             self._audio_tasks[session.call_id] = asyncio.create_task(
                 self._consume_room_audio(session.call_id, self.audio_transport)
             )
+
+    def ready_for_sip(self, call_id: str) -> bool:
+        provider = self._providers.get(call_id)
+        return bool(
+            provider is not None and provider.is_session_open()
+            and all(task is not None and not task.done() and not task.cancelling()
+                    for task in (self._tasks.get(call_id), self._audio_tasks.get(call_id)))
+        )
 
     async def stop(self, call_id: str) -> None:
         self._smart_turn_deferred_tools.pop(call_id, None)

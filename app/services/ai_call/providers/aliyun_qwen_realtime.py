@@ -11,12 +11,15 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
+from app.services.ai_call.agent_startup import SessionRejected
 from app.services.ai_call.providers.base import ProviderEvent
 from app.services.ai_call.realtime_model import resolve_realtime_url
 from app.services.ai_call.session_registry import KNOWLEDGE_FOCUS
 
 
 class QwenWebSocketProtocol(Protocol):
+    def is_open(self) -> bool: ...
+
     async def send_json(self, payload: dict[str, Any]) -> None: ...
 
     async def receive_json(self) -> dict[str, Any]: ...
@@ -287,7 +290,16 @@ class AliyunQwenRealtimeProvider:
         self._session_events: deque[dict[str, Any]] = deque()
         self.response_diagnostics: dict[str, Any] = {}
 
+    def is_session_open(self) -> bool:
+        return bool(
+            self.response_diagnostics.get("sessionUpdatedAt")
+            and self._websocket is not None
+            and self._websocket.is_open()
+        )
+
     async def connect(self) -> None:
+        self.response_diagnostics.pop("sessionUpdatedAt", None)
+        self.response_diagnostics.pop("sessionId", None)
         self._websocket = await self.websocket_factory(
             self._build_connect_url(),
             {"Authorization": f"Bearer {self.api_key}"},
@@ -306,8 +318,11 @@ class AliyunQwenRealtimeProvider:
                 except StopAsyncIteration as exc:
                     raise RuntimeError("Qwen 连接在 session.updated 确认前结束") from exc
                 self._session_events.append(payload)
+                # 握手期间断连时事件消费者尚未启动，提前保留排查用的会话标识。
+                if payload.get("type") == "session.created":
+                    self.response_diagnostics["sessionId"] = (payload.get("session") or {}).get("id")
                 if payload.get("type") == "error":
-                    raise RuntimeError(f"Qwen 会话配置失败: {sanitize_qwen_event_payload(payload)}")
+                    raise SessionRejected(payload)
                 if payload.get("type") == "session.updated":
                     self.response_diagnostics["sessionUpdatedAt"] = datetime.now(timezone.utc).isoformat()
                     return
@@ -449,6 +464,10 @@ async def _default_websocket_factory(
 class _WebsocketsJsonConnection:
     def __init__(self, websocket: Any) -> None:
         self.websocket = websocket
+
+    def is_open(self) -> bool:
+        from websockets.protocol import State
+        return self.websocket.state == State.OPEN
 
     async def send_json(self, payload: dict[str, Any]) -> None:
         await self.websocket.send(json.dumps(payload, ensure_ascii=False))

@@ -116,6 +116,9 @@ class FakeAgentManager:
         self.calls: list[tuple[str, str]] = []
         self.active: set[str] = set()
 
+    def ready_for_sip(self, resource) -> bool:
+        return True
+
     async def start(self, resource) -> str:
         self.calls.append(("start", resource.call_id))
         self.active.add(resource.call_id)
@@ -494,6 +497,34 @@ async def test_livekit_provider_missing_callee_is_permanent_no_resource() -> Non
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("case", ["offline", "no_track", "disconnected_during_check", "check_failed"])
+async def test_sip_rechecks_live_agent_before_invite(case):
+    class Agent(FakeAgentManager):
+        online = case != "offline"
+
+        def ready_for_sip(self, resource):
+            return self.online
+
+    agent = Agent()
+
+    class Rooms(FakeRoomManager):
+        async def get_participant_media(self, room_name, identity):
+            if case == "check_failed":
+                raise TimeoutError()
+            if case == "no_track":
+                return None
+            agent.online = False
+            return await super().get_participant_media(room_name, identity)
+
+    sip = FakeSipClient()
+    provider = _provider(room_manager=Rooms(), agent_manager=agent, sip_client=sip)
+    observation = await provider.apply(_effect("CREATE_SIP_PARTICIPANT"))
+    assert observation.kind == ProviderObservationKind.PERMANENT_NO_RESOURCE
+    assert observation.failure_code == "AI_NOT_READY"
+    assert not sip.calls
+
+
+@pytest.mark.anyio
 async def test_livekit_provider_passes_selected_line_config_to_sip_client() -> None:
     from app.services.ai_call.livekit_sip import SipOutboundConfig
     from app.services.ai_call.runtime_control.livekit_provider import (
@@ -693,10 +724,10 @@ async def test_model_create_reconciliation_observes_resources_after_configuratio
         AiCallRecordModel: SimpleNamespace(
             call_id="call-1", room_name="ai-call-call-1",
             participant_identity="caller-call-1", callee_phone_number=None,
-            entry_type="web",
+            entry_type="web", business_type=None, business_id=None,
         ),
         AiCallRuntimeCommandModel: SimpleNamespace(payload_json=json.dumps({
-            "model": "qwen3.5-omni-flash-realtime", "voice": "tenant_voice_1",
+            "model": "qwen3.5-omni-flash-realtime", "voice": "tenant_voice_1", "voice_user_id": 12,
         })),
         AiCallRuntimeEffectModel: SimpleNamespace(command_id=77, resource_generation=7),
         AiCallTenantVoiceProfileModel: 100,
@@ -734,7 +765,7 @@ async def test_model_create_reconciliation_observes_resources_after_configuratio
 
     if configuration_change == "voice_disabled":
         rows[AiCallTenantVoiceProfileModel] = None
-        expected_failure = "音色不存在、未启用或不适用于当前租户及模型"
+        expected_failure = "音色不存在、未启用或不适用于当前账号及模型"
     else:
         config.qwen_realtime_model = "qwen-audio-3.1-realtime-plus"
         expected_failure = "模型对照需使用 Omni、server_vad 且关闭客户发言审核的服务基线"
@@ -1377,7 +1408,7 @@ async def test_resource_resolver_composes_task_prompt_for_agent_attach(monkeypat
         instructions="业务话术", prompt_hash="original", opening_message="您好刘先生，想介绍一下 GEO。",
         opening_message_hash="opening", prompt_source_key="intro_geo",
     )
-    snapshot_lookup = AsyncMock(return_value=(10, '{"voice":{"voice":"Cherry","speakingStyle":"gentle"}}'))
+    snapshot_lookup = AsyncMock(return_value=(10, '{"voice":{"voice":"Tina","speakingStyle":"gentle"}}'))
     monkeypatch.setattr(AiCallRecordRepository, "get_outbound_attempt_task_snapshot", snapshot_lookup)
 
     class PromptResolver:
@@ -1409,7 +1440,7 @@ async def test_resource_resolver_composes_task_prompt_for_agent_attach(monkeypat
         ),
         AiCallRuntimeCommandModel: SimpleNamespace(
             payload_json=(
-                '{"business_params":{"customerName":"刘先生"},"voice":"Cherry"}'
+                '{"business_params":{"customerName":"刘先生"},"voice":"Tina"}'
             )
         ),
     }

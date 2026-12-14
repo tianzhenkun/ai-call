@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1.ai_call.model import AiCallRecordModel
 from app.core.logger import log
+from app.services.ai_call.agent_startup import AgentStartupError, failure_code
 from app.services.ai_call.runtime_control.command_repository import (
     CommandDecision,
     EndCallIntent,
@@ -23,6 +24,7 @@ from app.services.ai_call.runtime_control.dialogue_bridge import (
     OwnerDialogueFinalizeResult,
 )
 from app.services.ai_call.runtime_control.effect_repository import (
+    EffectClaim,
     EffectSpec,
     ProviderObservation,
     ProviderObservationKind,
@@ -114,15 +116,31 @@ class _FailClosedProvider:
         if remaining <= 0:
             await self._fail_closed()
             raise _OwnerFailClosed("owner fail-closed deadline reached")
+        attaching = isinstance(effect, EffectClaim) and effect.is_sip_agent_start
         try:
-            async with asyncio.timeout(remaining):
+            # 给失败结果落库和发起清理留出余量，不越过 owner 的硬截止时间。
+            budget = min(10.0, max(0.0, remaining - 1.0)) if attaching else remaining
+            async with asyncio.timeout(budget):
                 observation = await self._delegate.apply(effect)
-        except TimeoutError as exc:
-            if self._watchdog.creation_allowed():
+        except Exception as exc:
+            if not self._watchdog.creation_allowed():
+                self._watchdog.trip()
+                await self._fail_closed()
+                raise _OwnerFailClosed("owner fail-closed deadline reached") from exc
+            if not attaching:
                 raise
-            self._watchdog.trip()
-            await self._fail_closed()
-            raise _OwnerFailClosed("owner fail-closed deadline reached") from exc
+            # LiveKit 查询或数据库连接中断不能归为模型断连。
+            code = failure_code(exc) if isinstance(exc, (AgentStartupError, TimeoutError)) else "AI_START_FAILED"
+            log.error("AI startup call={} phase=agent_attach error_type={} code={}",
+                      effect.call_id, type(exc).__name__, code)
+            observation = ProviderObservation(
+                kind=(
+                    ProviderObservationKind.PERMANENT_NO_RESOURCE
+                    if isinstance(exc, AgentStartupError) and exc.before_media
+                    else ProviderObservationKind.UNCERTAIN
+                ),
+                failure_code=code, error_message=code,
+            )
         if self._watchdog.must_stop_media():
             await self._fail_closed()
             raise _OwnerFailClosed("owner fail-closed deadline reached")

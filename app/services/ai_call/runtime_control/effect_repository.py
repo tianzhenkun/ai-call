@@ -13,7 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.api.v1.ai_call.model import AiCallRecordModel
-from app.services.ai_call.runtime_control.command_repository import CommandClaim
+from app.services.ai_call.runtime_control.command_repository import (
+    CommandClaim,
+    EndCallIntent,
+    RuntimeCommandRepository,
+)
 from app.services.ai_call.runtime_control.customer_track import customer_track_keys
 from app.services.ai_call.runtime_control.models import (
     AiCallRuntimeCommandModel,
@@ -42,6 +46,12 @@ CREATE_EFFECT_TYPES = frozenset(
         "START_TRACK_EGRESS",
     }
 )
+# 启动依赖在领取动作的 UPDATE 内校验，旧命令恢复时同样有效。
+_START_PREREQUISITES = {
+    "ATTACH_AGENT_PARTICIPANT": ("CREATE_ROOM",),
+    "CREATE_SIP_PARTICIPANT": ("CREATE_ROOM", "ATTACH_AGENT_PARTICIPANT"),
+}
+
 AUXILIARY_START_EFFECT_TYPES = frozenset(
     {"START_EGRESS", "START_TRACK_EGRESS"}
 )
@@ -133,6 +143,15 @@ class EffectClaim:
     provider_namespace: str
     resource_key: str
     reservation_token: str | None = None
+    entry_type: str | None = None
+
+    @property
+    def is_sip_agent_start(self) -> bool:
+        return (
+            self.effect_type == "ATTACH_AGENT_PARTICIPANT"
+            and self.entry_type in {"direct_sip", "outbound"}
+            and not self.reconcile_only
+        )
 
 
 class EffectRegistrationError(RuntimeError):
@@ -291,8 +310,7 @@ class RuntimeEffectRepository:
         )
         for create in creates:
             if (
-                create.effect_type in AUXILIARY_START_EFFECT_TYPES
-                and create.status == EffectStatus.PENDING
+                create.status == EffectStatus.PENDING
                 and create.attempt_count == 0
                 and create.processing_owner_id is None
                 and create.processing_fencing_token is None
@@ -355,6 +373,7 @@ class RuntimeEffectRepository:
                     AiCallRuntimeEffectModel.resource_generation,
                     AiCallRuntimeEffectModel.attempt_count,
                     AiCallRecordModel.participant_identity,
+                    AiCallRecordModel.entry_type,
                     AiCallRecordModel.answered_at,
                     AiCallRecordModel.terminal_requested_at,
                 )
@@ -389,6 +408,29 @@ class RuntimeEffectRepository:
         prerequisite = aliased(AiCallRuntimeEffectModel)
         for candidate in candidates:
             claim_gate = []
+            # 只限制新建。已发出的 SIP 请求即使 AI 已掉线也必须允许只读对账。
+            if (
+                candidate.entry_type in {"direct_sip", "outbound"}
+                and candidate.status == EffectStatus.PENDING
+                and candidate.effect_type in _START_PREREQUISITES
+            ):
+                claim_gate.extend((
+                    AiCallRuntimeEffectModel.fencing_token == owner_lease.fencing_token,
+                    AiCallRuntimeEffectModel.resource_generation == owner_lease.fencing_token,
+                ))
+                for required in _START_PREREQUISITES[candidate.effect_type]:
+                    claim_gate.append(exists().where(
+                        prerequisite.tenant_id == owner_lease.tenant_id,
+                        prerequisite.call_id == owner_lease.call_id,
+                        prerequisite.command_id == AiCallRuntimeEffectModel.command_id,
+                        prerequisite.provider_namespace == AiCallRuntimeEffectModel.provider_namespace,
+                        prerequisite.fencing_token == owner_lease.fencing_token,
+                        prerequisite.resource_generation == owner_lease.fencing_token,
+                        prerequisite.effect_type == required,
+                        prerequisite.status == EffectStatus.APPLIED,
+                        prerequisite.provider_reference.is_not(None),
+                        prerequisite.provider_reference != "",
+                    ))
             if candidate.effect_type == "START_EGRESS":
                 first_attempt = (
                     candidate.status == EffectStatus.PENDING
@@ -491,6 +533,9 @@ class RuntimeEffectRepository:
                         AiCallRuntimeEffectModel.id == candidate.id,
                         AiCallRuntimeEffectModel.tenant_id == owner_lease.tenant_id,
                         AiCallRuntimeEffectModel.call_id == owner_lease.call_id,
+                        # 不允许并发提交把只读对账变成可重放的创建操作。
+                        AiCallRuntimeEffectModel.status == candidate.status,
+                        AiCallRuntimeEffectModel.attempt_count == candidate.attempt_count,
                         eligible_status,
                         owner_valid,
                         ~unmet_dependency,
@@ -562,6 +607,7 @@ class RuntimeEffectRepository:
                     provider_namespace=row.provider_namespace,
                     resource_key=row.resource_key,
                     reservation_token=reservation_token,
+                    entry_type=candidate.entry_type,
                 )
         return None
 
@@ -664,6 +710,17 @@ class RuntimeEffectRepository:
                 effect.reconcile_after or now, now + timedelta(seconds=1)
             )
         self._apply_reservation_observation(reservation, effect, observation, now)
+        if record.terminal_requested_at is None and record.entry_type in {"direct_sip", "outbound"}:
+            failure = _startup_failure(claim, observation)
+            if failure:
+                # 已校验 owner 并锁定通话，在同一事务中保存首因、禁止拨号并触发清理。
+                await RuntimeCommandRepository(self._session).request_end(EndCallIntent(
+                    tenant_id=claim.tenant_id, call_id=claim.call_id, source="agent_start",
+                    end_reason="agent_start_failed", dedupe_key=f"startup-failed:{claim.call_id}",
+                    evidence={"effect": claim.effect_type, "code": failure},
+                ))
+                record.failure_stage = record.failure_stage or "agent_start"
+                record.failure_message = record.failure_message or failure
         await self._recording_repository.project(
             record=record,
             effect=effect,
@@ -1116,6 +1173,25 @@ class RuntimeEffectRepository:
             effect.absence_observation_count = 0
         _clear_processing(effect)
         effect.updated_at = now
+
+
+def _startup_failure(claim: EffectClaim, observation: ProviderObservation) -> str | None:
+    if claim.effect_type == "CREATE_SIP_PARTICIPANT":
+        if observation.failure_code == "AI_NOT_READY" and not claim.reconcile_only:
+            return "AI_NOT_READY"
+    elif claim.effect_type == "ATTACH_AGENT_PARTICIPANT":
+        if observation.failure_code in {
+            "AI_START_FAILED", "AI_MODEL_AUTH_FAILED", "AI_MODEL_HANDSHAKE_FAILED",
+            "AI_SESSION_REJECTED", "AI_START_TIMEOUT", "AI_MODEL_DISCONNECTED", "AI_MEDIA_FAILED",
+        }:
+            return observation.failure_code
+        if observation.kind == ProviderObservationKind.PERMANENT_NO_RESOURCE:
+            return "AI_START_FAILED"
+        if observation.kind == ProviderObservationKind.RESOURCE_ABSENT:
+            return "AI_NOT_READY"
+    elif claim.effect_type == "CREATE_ROOM" and observation.kind == ProviderObservationKind.PERMANENT_NO_RESOURCE:
+        return "AI_START_FAILED"
+    return None
 
 
 def _destroy_spec(

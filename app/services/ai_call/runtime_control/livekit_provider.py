@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from collections.abc import Awaitable, Callable
@@ -11,6 +12,7 @@ from typing import Any, Protocol
 from sqlalchemy import select
 
 from app.core.exceptions import CustomException
+from app.core.logger import log
 from app.services.ai_call.credit_metering import (
     CreditAdmissionDenied,
     CreditMeteringClient,
@@ -386,6 +388,8 @@ class RuntimeAgentManager(Protocol):
 
     async def exists(self, call_id: str) -> bool: ...
 
+    def ready_for_sip(self, resource: RuntimeProviderResource) -> bool: ...
+
     async def stop(self, call_id: str) -> None: ...
 
     async def finalize_dialogue(
@@ -541,6 +545,12 @@ class OwnerRuntimeAgentManager:
 
     async def exists(self, call_id: str) -> bool:
         return call_id in self._active_identities
+
+    def ready_for_sip(self, resource: RuntimeProviderResource) -> bool:
+        return (
+            self._active_identities.get(resource.call_id) == resource.agent_participant_identity
+            and self._orchestrator.agent_runner.ready_for_sip(resource.call_id)
+        )
 
     async def start_opening(self, call_id: str) -> None:
         await self._orchestrator.start_opening(call_id)
@@ -779,6 +789,8 @@ class LiveKitRuntimeProvider:
                 )
             return ProviderObservation(kind=ProviderObservationKind.RESOURCE_ABSENT)
         except TimeoutError as exc:
+            if effect.is_sip_agent_start:
+                raise
             return ProviderObservation(
                 kind=ProviderObservationKind.UNCERTAIN,
                 error_message=f"{type(exc).__name__}: {exc!s}",
@@ -837,8 +849,25 @@ class LiveKitRuntimeProvider:
                 != self._allowed_callee_phone_number
             ):
                 raise ProviderPolicyDeniedError("callee does not match allowlist")
+            if not self._agent_manager.ready_for_sip(resource):
+                raise ProviderPreconditionError("AI_NOT_READY")
             if resource.entry_type == "outbound" and self._credit_admission is not None:
                 await self._credit_admission(resource.call_id)
+            # 计费准入可能等待网络。核对同代 AI 的远端音轨和本地连接后立即拨号。
+            try:
+                async with asyncio.timeout(2):
+                    media = await self.query_agent_media(
+                        resource.room_name, resource.agent_participant_identity
+                    )
+            except Exception as exc:
+                log.warning("AI startup call={} phase=media_check error_type={}",
+                            resource.call_id, type(exc).__name__)
+                raise ProviderPreconditionError("AI_NOT_READY") from exc
+            if (
+                not media.ready or media.participant_identity != resource.agent_participant_identity
+                or not media.track_sid or not self._agent_manager.ready_for_sip(resource)
+            ):
+                raise ProviderPreconditionError("AI_NOT_READY")
             result = await self._sip_client.create_participant(
                 room_name=resource.room_name,
                 participant_identity=resource.customer_participant_identity,
@@ -1255,7 +1284,9 @@ class LiveKitRuntimeProvider:
                         else ProviderObservationKind.UNCERTAIN
                     )
                 ),
-                provider_reference=provider_reference,
+                provider_reference=provider_reference or (
+                    resource.agent_participant_identity if local_exists and participant_exists else None
+                ),
             )
         if effect.effect_type == "CREATE_SIP_PARTICIPANT":
             present = await self._room_manager.participant_exists(

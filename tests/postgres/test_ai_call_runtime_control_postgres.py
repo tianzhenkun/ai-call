@@ -543,7 +543,10 @@ async def test_handoff_media_migration_is_idempotent_and_portable() -> None:
 
 
 async def _reset_repository_schema(engine) -> None:
+    from app.services.ai_call.credit_metering import ReachCreditUsageOutboxModel
+
     tables = (
+        ReachCreditUsageOutboxModel.__table__,
         AiCallPromptProfileModel.__table__,
         AiCallSipLineModel.__table__,
         AiCallWebhookQuarantineModel.__table__,
@@ -1429,7 +1432,7 @@ async def test_command_query_is_tenant_scoped_and_returns_only_parsed_persistent
                     tenant_id="tenant-a",
                     entry_type="web",
                     idempotency_key="start:command-query:a",
-                    payload={"voice": "voice-a"},
+                    payload={"voice": "Tina"},
                     sensitive_payload_ciphertext="ciphertext-must-not-leak",
                 )
             )
@@ -1438,7 +1441,7 @@ async def test_command_query_is_tenant_scoped_and_returns_only_parsed_persistent
                     tenant_id="tenant-b",
                     entry_type="web",
                     idempotency_key="start:command-query:b",
-                    payload={"voice": "voice-b"},
+                    payload={"voice": "Serena"},
                 )
             )
 
@@ -2923,6 +2926,20 @@ async def test_sip_reservation_follows_effect_lifecycle_and_rejects_stale_token(
                     resource_generation=lease.fencing_token,
                 ),
             )
+            # 先注册 SIP 验证领取不依赖排序，缺失前置动作时不能拨号。
+            for kind in ("CREATE_ROOM", "ATTACH_AGENT_PARTICIPANT"):
+                assert await effects.claim_next(lease) is None
+                await effects.register(start_claim, EffectSpec(
+                    effect_type=kind, idempotency_key=f"start:{kind}",
+                    provider_namespace="stub:reservation-lifecycle",
+                    provider_idempotency_key=f"provider:{kind}",
+                    resource_key=f"{kind}:g1", resource_generation=lease.fencing_token,
+                ))
+                prerequisite = await effects.claim_next(lease)
+                assert prerequisite and prerequisite.effect_type == kind
+                assert await effects.submit(prerequisite, ProviderObservation(
+                    kind=ProviderObservationKind.RESOURCE_PRESENT, provider_reference=kind,
+                ))
             assert await commands.complete(
                 start_claim,
                 CommandDecision(status=CommandStatus.SUCCEEDED),
@@ -3003,14 +3020,16 @@ async def test_sip_reservation_follows_effect_lifecycle_and_rejects_stale_token(
             end_claim = await commands.claim_pending_end(lease)
             assert end_claim is not None and end_claim.command_id == end.command_id
             graph = await effects.register_end_graph(end_claim)
-            assert len(graph) == 1 and graph[0].effect_type == "HANGUP_SIP"
+            assert {item.effect_type for item in graph} == {
+                "HANGUP_SIP", "DISCONNECT_AGENT_PARTICIPANT", "DELETE_ROOM"
+            }
             assert await commands.complete(
                 end_claim,
                 CommandDecision(status=CommandStatus.SUCCEEDED),
             )
 
             hangup_claim = await effects.claim_next(lease)
-            assert hangup_claim is not None
+            assert hangup_claim is not None and hangup_claim.effect_type == "HANGUP_SIP"
             assert hangup_claim.reservation_token == reservation_token
             await session.execute(
                 text(
@@ -3044,6 +3063,12 @@ async def test_sip_reservation_follows_effect_lifecycle_and_rejects_stale_token(
                 )
                 == "RELEASED"
             )
+            for kind in ("DISCONNECT_AGENT_PARTICIPANT", "DELETE_ROOM"):
+                remaining = await effects.claim_next(lease)
+                assert remaining and remaining.effect_type == kind
+                assert await effects.submit(remaining, ProviderObservation(
+                    kind=ProviderObservationKind.TERMINAL_CONFIRMED,
+                ))
             await _finalize_owner_dialogue_for_cleanup(session, lease)
             assert await effects.mark_cleanup_clean(lease)
             assert (
@@ -4738,6 +4763,17 @@ async def test_effect_registration_is_authorized_but_later_claim_is_command_inde
             )
             room = await effects.register(start_claim, room_spec)
             assert await effects.register(start_claim, room_spec) == room
+            agent = await effects.register(
+                start_claim,
+                EffectSpec(
+                    effect_type="ATTACH_AGENT_PARTICIPANT",
+                    idempotency_key="effect:attach-agent:independent",
+                    provider_namespace="stub:independent",
+                    provider_idempotency_key="provider:attach-agent:independent",
+                    resource_key="agent:effect-independent:g1",
+                    resource_generation=lease.fencing_token,
+                ),
+            )
             sip = await effects.register(
                 start_claim,
                 EffectSpec(
@@ -4786,12 +4822,20 @@ async def test_effect_registration_is_authorized_but_later_claim_is_command_inde
                     provider_reference="room-ref",
                 ),
             )
+            assert first_create_claim.effect_id == room.effect_id
+            attach = await effects.claim_next(lease)
+            assert attach is not None and attach.effect_id == agent.effect_id
+            assert await effects.claim_next(lease) is None
+            assert await effects.submit(
+                attach,
+                ProviderObservation(
+                    kind=ProviderObservationKind.RESOURCE_PRESENT,
+                    provider_reference="agent-ref",
+                ),
+            )
             second_create_claim = await effects.claim_next(lease)
             assert second_create_claim is not None
-            assert {first_create_claim.effect_id, second_create_claim.effect_id} == {
-                room.effect_id,
-                sip.effect_id,
-            }
+            assert second_create_claim.effect_id == sip.effect_id
             assert await effects.submit(
                 second_create_claim,
                 ProviderObservation(
@@ -4826,6 +4870,7 @@ async def test_effect_registration_is_authorized_but_later_claim_is_command_inde
             graph = await effects.register_end_graph(end_claim)
             assert {effect.effect_type for effect in graph} == {
                 "HANGUP_SIP",
+                "DISCONNECT_AGENT_PARTICIPANT",
                 "STOP_EGRESS",
                 "DELETE_ROOM",
             }
@@ -4842,13 +4887,11 @@ async def test_effect_registration_is_authorized_but_later_claim_is_command_inde
                 CommandDecision(status=CommandStatus.SUCCEEDED),
             )
 
-            cleanup_claims = [
-                await effects.claim_next(lease),
-                await effects.claim_next(lease),
-            ]
+            cleanup_claims = [await effects.claim_next(lease) for _ in range(3)]
             assert all(claim is not None for claim in cleanup_claims)
             assert {claim.effect_type for claim in cleanup_claims if claim} == {
                 "HANGUP_SIP",
+                "DISCONNECT_AGENT_PARTICIPANT",
                 "STOP_EGRESS",
             }
             assert await effects.claim_next(lease) is None
@@ -5632,7 +5675,7 @@ async def test_postgres_wakeup_two_dispatchers_and_runtimes_keep_single_winner()
                     tenant_id="tenant-a",
                     entry_type="web",
                     idempotency_key="postgres-wakeup:single-winner",
-                    payload={"voice": "voice-a", "business_id": "single-winner"},
+                    payload={"voice": "Tina", "business_id": "single-winner"},
                     business_id="single-winner",
                     allocation_timeout_seconds=30,
                 )
@@ -5734,7 +5777,7 @@ async def test_web_db_only_two_dispatchers_and_runtimes_complete_start_end_loop(
                     entry_type="web",
                     idempotency_key="web:db-only:full-loop",
                     payload={
-                        "voice": "voice-a",
+                        "voice": "Tina",
                         "business_id": "business-full-loop",
                         "scene_code": "collection",
                         "business_params": {"case": "full-loop"},
@@ -5915,7 +5958,7 @@ async def test_direct_sip_db_only_two_dispatchers_and_runtimes_complete_start_en
                     entry_type="direct_sip",
                     idempotency_key="direct-sip:db-only:full-loop",
                     payload={
-                        "voice": "voice-a",
+                        "voice": "Tina",
                         "business_id": "business-direct-sip",
                         "scene_code": "collection",
                         "business_params": {"case": "direct-sip-full-loop"},
@@ -6120,7 +6163,7 @@ async def test_web_db_only_waits_without_worker_then_expires_from_database_deadl
                     tenant_id="tenant-a",
                     entry_type="web",
                     idempotency_key="web:db-only:allocation-timeout",
-                    payload={"voice": "voice-a"},
+                    payload={"voice": "Tina"},
                     allocation_timeout_seconds=30,
                 )
             )
@@ -6207,7 +6250,7 @@ async def test_web_db_only_idempotency_and_terminal_barrier_leave_no_extra_rows(
         tenant_id="tenant-a",
         entry_type="web",
         idempotency_key="web:db-only:idempotency",
-        payload={"voice": "voice-a", "business_id": "business-a"},
+        payload={"voice": "Tina", "business_id": "business-a"},
         business_id="business-a",
         allocation_timeout_seconds=30,
     )
@@ -6225,7 +6268,7 @@ async def test_web_db_only_idempotency_and_terminal_barrier_leave_no_extra_rows(
                 await service.submit(
                     replace(
                         request,
-                        payload={"voice": "voice-b", "business_id": "business-a"},
+                        payload={"voice": "Serena", "business_id": "business-a"},
                     )
                 )
 
@@ -6324,7 +6367,7 @@ async def test_web_db_only_latency_measurement() -> None:
                         entry_type="web",
                         idempotency_key=f"web:db-only:latency:{index}",
                         payload={
-                            "voice": "voice-a",
+                            "voice": "Tina",
                             "business_id": f"latency-{index}",
                             "scene_code": "collection",
                             "business_params": {"sample": index},
@@ -6466,7 +6509,7 @@ async def test_postgres_wakeup_latency_measurement() -> None:
                         entry_type="web",
                         idempotency_key=f"postgres-wakeup:latency:{index}",
                         payload={
-                            "voice": "voice-a",
+                            "voice": "Tina",
                             "business_id": f"latency-{index}",
                             "scene_code": "collection",
                             "business_params": {"sample": index},
@@ -6572,6 +6615,95 @@ async def test_postgres_wakeup_latency_measurement() -> None:
         await engine.dispose()
 
 
+@pytest.mark.parametrize("failure", ["disconnect", "recovery", "before_dial", "attach_error"])
+async def test_agent_unavailable_never_dials_and_preserves_failure(failure: str) -> None:
+    from app.services.ai_call.agent_startup import AgentStartupError
+
+    class StartupFault(DeterministicDbOnlyProviderStub):
+        dialed = False
+
+        async def apply(self, effect):
+            if effect.effect_type == "ATTACH_AGENT_PARTICIPANT":
+                if effect.reconcile_only:
+                    return ProviderObservation(ProviderObservationKind.RESOURCE_ABSENT)
+                if failure == "disconnect":
+                    raise AgentStartupError("AI_MODEL_DISCONNECTED", before_media=True)
+                if failure == "attach_error":
+                    raise ConnectionError("LiveKit unavailable")
+                if failure == "recovery":
+                    raise asyncio.CancelledError()
+            if effect.effect_type == "CREATE_SIP_PARTICIPANT":
+                if failure == "before_dial":
+                    return ProviderObservation(
+                        ProviderObservationKind.PERMANENT_NO_RESOURCE,
+                        failure_code="AI_NOT_READY",
+                    )
+                self.dialed = True
+            return await super().apply(effect)
+
+    engine = create_async_engine(_async_dsn(), isolation_level="READ COMMITTED")
+    await _reset_repository_schema(engine)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory.begin() as session:
+            await _insert_sip_line(session, line_id=704, max_concurrency=1)
+            worker = await WorkerRegistryRepository(session).register(
+                WorkerRegistration(
+                    deployment_instance_id="startup-failure",
+                    startup_id=UUID("c0000000-3333-4333-8333-333333333332"),
+                    capacity=2,
+                    cleanup_capacity=1,
+                )
+            )
+            start = await RuntimeCommandRepository(session).create_start_call(
+                _direct_sip_intent(idempotency_key="start:failed", payload={"line_id": 704})
+            )
+        assert await DispatcherControlService(factory).run_once() == 1
+        provider = StartupFault()
+        runtime = RuntimeControlService(
+            worker_id=worker.worker_id, registry=RuntimeRegistry(),
+            session_factory=factory, provider=provider,
+        )
+        if failure == "recovery":
+            with pytest.raises(asyncio.CancelledError):
+                await runtime.run_once()
+            await runtime.run_once()
+            assert not provider.dialed
+            async with factory.begin() as db:
+                await db.execute(text(
+                    "update ai_call_runtime_effect set processing_expires_at=clock_timestamp() "
+                    "where call_id=:call_id and effect_type='ATTACH_AGENT_PARTICIPANT'"
+                ), {"call_id": start.call_id})
+        await runtime.run_once()
+        assert not provider.dialed
+        async with factory.begin() as db:
+            record = await db.scalar(select(AiCallRecordModel).where(AiCallRecordModel.call_id == start.call_id))
+            assert record.terminal_requested_at is not None
+            await RuntimeCommandRepository(db).request_end(EndCallIntent(
+                tenant_id="tenant-a", call_id=start.call_id, source="livekit_webhook",
+                end_reason="sip_participant_left", dedupe_key="late-sip-left",
+            ))
+        for _ in range(3):
+            await runtime.run_once()
+        assert not provider.dialed
+        async with factory() as db:
+            record = await db.scalar(select(AiCallRecordModel).where(AiCallRecordModel.call_id == start.call_id))
+            assert record.status == "failed"
+            assert record.failure_stage == "agent_start"
+            assert record.end_reason == "agent_start_failed"
+            assert record.failure_message == {
+                "disconnect": "AI_MODEL_DISCONNECTED",
+                "attach_error": "AI_START_FAILED",
+                "recovery": "AI_NOT_READY",
+                "before_dial": "AI_NOT_READY",
+            }[failure]
+            assert await db.scalar(select(AiCallSipLineReservationModel.status).where(
+                AiCallSipLineReservationModel.call_id == start.call_id
+            )) == "RELEASED"
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.parametrize("recording_enabled", [False, True])
 async def test_interrupted_agent_attach_cannot_block_shared_sip_cleanup(
     recording_enabled: bool,
@@ -6590,9 +6722,7 @@ async def test_interrupted_agent_attach_cannot_block_shared_sip_cleanup(
         async def apply(self, effect):
             if effect.call_id != start.call_id:
                 return await super().apply(effect)
-            if effect.effect_type == "ATTACH_AGENT_PARTICIPANT":
-                if not effect.reconcile_only:
-                    raise ConnectionError("agent start interrupted")
+            if effect.effect_type == "ATTACH_AGENT_PARTICIPANT" and effect.reconcile_only:
                 return ProviderObservation(ProviderObservationKind.RESOURCE_ABSENT)
             if effect.effect_type == "HANGUP_SIP":
                 if not self.hangup_confirmed:
@@ -6633,9 +6763,8 @@ async def test_interrupted_agent_attach_cannot_block_shared_sip_cleanup(
             session_factory=factory,
             provider=provider,
         )
-        with pytest.raises(ConnectionError, match="agent start interrupted"):
-            await runtime.run_once()
-        assert await runtime.run_once() == 1  # 接入动作租约尚未过期，SIP 已创建。
+        # 构造升级前已拨出、AI 接入结果丢失的历史快照，仍须完整执行挂断确认。
+        assert await runtime.run_once() == 1
         reservation = select(AiCallSipLineReservationModel.status).where(
             AiCallSipLineReservationModel.call_id == start.call_id
         )
@@ -6643,12 +6772,12 @@ async def test_interrupted_agent_attach_cannot_block_shared_sip_cleanup(
             assert await session.scalar(reservation) == "ACTIVE"
             await session.execute(
                 text(
-                    "update ai_call_runtime_effect set processing_expires_at=clock_timestamp() "
+                    "update ai_call_runtime_effect set status='APPLYING', provider_reference=null, "
+                    "processing_expires_at=clock_timestamp() "
                     "where call_id=:call_id and effect_type='ATTACH_AGENT_PARTICIPANT'"
                 ),
                 {"call_id": start.call_id},
             )
-        assert await runtime.run_once() == 1  # 只读核对未找到 AI 参与者。
         async with factory.begin() as session:
             await RuntimeCommandRepository(session).request_end(
                 EndCallIntent(
@@ -7194,6 +7323,7 @@ async def _insert_outbound_task(
             scene_code="intro_contract",
             voice="Tina",
             voice_name="Tina",
+            voice_target_model="qwen3.8-omni-flash-realtime",
             rule_id=generate_snowflake_id(),
             rule_name="测试规则",
             rule_summary="测试规则摘要",
@@ -7786,7 +7916,16 @@ async def test_outbound_timeout_reconcile_lease_takeover_is_single_projection() 
         await engine.dispose()
 
 
-async def test_outbound_db_only_two_instances_create_one_dialing_chain() -> None:
+@pytest.mark.parametrize("agent_available", [True, False])
+async def test_outbound_db_only_two_instances_create_one_dialing_chain(agent_available: bool) -> None:
+    from app.services.ai_call.agent_startup import AgentStartupError
+
+    class OutboundProvider(DeterministicDbOnlyProviderStub):
+        async def apply(self, effect):
+            if not agent_available and effect.effect_type == "ATTACH_AGENT_PARTICIPANT":
+                raise AgentStartupError("AI_MODEL_DISCONNECTED", before_media=True)
+            return await super().apply(effect)
+
     class RejectingLegacyDialer:
         dialer_type = "sip"
         manages_call_record = True
@@ -7850,6 +7989,7 @@ async def test_outbound_db_only_two_instances_create_one_dialing_chain() -> None
                     scene_code="intro_contract",
                     voice="Tina",
                     voice_name="Tina",
+                    voice_target_model="qwen3.8-omni-flash-realtime",
                     rule_id=generate_snowflake_id(),
                     rule_name="测试规则",
                     rule_summary="测试规则摘要",
@@ -7939,8 +8079,8 @@ async def test_outbound_db_only_two_instances_create_one_dialing_chain() -> None
         )
         assert sum(dispatcher_counts) == 1
 
-        provider_a = DeterministicDbOnlyProviderStub()
-        provider_b = DeterministicDbOnlyProviderStub()
+        provider_a = OutboundProvider()
+        provider_b = OutboundProvider()
         runtime_a = RuntimeControlService(
             worker_id=worker_a.worker_id,
             registry=RuntimeRegistry(),
@@ -7962,6 +8102,8 @@ async def test_outbound_db_only_two_instances_create_one_dialing_chain() -> None
             runtime_b.run_once(),
         )
         assert sum(runtime_counts) == 1
+        if not agent_available:
+            await asyncio.gather(runtime_a.run_once(), runtime_b.run_once())
 
         reconciler_counts = await asyncio.gather(
             OutboundAttemptReconcileWorker(
@@ -8039,6 +8181,17 @@ async def test_outbound_db_only_two_instances_create_one_dialing_chain() -> None
             "start_command": 1,
             "reservation": 1,
         }
+        if not agent_available:
+            assert attempt.status == "FAILED" and attempt.call_result == "call_failed"
+            assert attempt.error_message == "AI_MODEL_DISCONNECTED"
+            assert target.latest_result == "call_failed"
+            assert record.status == "failed" and record.resource_cleanup_status == "clean"
+            assert reservation.status == "RELEASED"
+            assert all(
+                call["effect_type"] != "CREATE_SIP_PARTICIPANT"
+                for call in provider_a.calls + provider_b.calls
+            )
+            return
         assert attempt is not None and attempt.status == "DIALING"
         assert target is not None and target.status == "DIALING"
         assert reservation is not None

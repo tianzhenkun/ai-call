@@ -87,6 +87,7 @@ class _FakeSession:
     def __init__(self) -> None:
         self.record = SimpleNamespace(
             status="ending",
+            end_reason=None,
             answered_at=None,
             terminal_requested_at=None,
             ended_at=None,

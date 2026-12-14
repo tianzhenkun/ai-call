@@ -222,7 +222,9 @@ class EndCallHandler:
                 )
                 if record is not None:
                     business_ended_at = record.terminal_requested_at or ended_at
-                    record.status = "completed"
+                    record.status = (
+                        "failed" if record.end_reason == "agent_start_failed" else "completed"
+                    )
                     record.ended_at = business_ended_at
                     if record.answered_at is not None:
                         record.duration_ms = _connected_duration_ms(

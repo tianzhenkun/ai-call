@@ -111,9 +111,8 @@ class LiveKitRoomAudioTransport:
                 session.local_participant_identity or f"agent-{session.call_id}",
             ),
         )
-        await room.local_participant.publish_track(track, options)
-
         self._rooms[session.call_id] = room
+        await room.local_participant.publish_track(track, options)
         self._sources[session.call_id] = source
         for participant in getattr(room, "remote_participants", {}).values():
             self._on_participant_updated(session.call_id, participant)
