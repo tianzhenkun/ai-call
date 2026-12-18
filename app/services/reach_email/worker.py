@@ -50,8 +50,11 @@ from app.services.reach_email.scheduling import (
     TASK_WAIT_REASONS,
     WAIT_LABELS,
     account_send_time,
+    allocate_sender,
     attempt_query,
     followup_send_time,
+    plannable_initial,
+    replan_initial,
     task_send_time,
 )
 from app.services.reach_email.security import CredentialCipher, configured_secret
@@ -199,6 +202,18 @@ class EmailWorker:
             await db.execute(update(Task).where(Task.status == 'scheduled', Task.scheduled_at <= stamp)
                              .values(status='running', version=Task.version + 1))
 
+            # 旧任务曾给整批首封写入同一个到期时间。每轮至多修复一个任务，
+            # 只扫描已到期的队列，正常错峰的任务不会重写。
+            crowded = select(Message.task_id).where(
+                Message.task_id == Task.id, Message.tenant_id == Task.tenant_id,
+                Message.owner_id == Task.owner_id, Message.due_at <= stamp,
+                plannable_initial(),
+            ).group_by(Message.task_id, Message.due_at).having(func.count() > 1).exists()
+            task = await db.scalar(select(Task).where(Task.status == 'running', crowded)
+                                   .order_by(Task.id).limit(1).with_for_update())
+            if task:
+                await replan_initial(db, task, stamp, recovering=True)
+
     def attempt_query(self, row, since, **filters):
         return attempt_query(row, since, **filters)
 
@@ -238,13 +253,8 @@ class EmailWorker:
             selected = accounts[0]
         else:
             # 先固定分配结果，再等待间隔和额度；重试、跟进不能重复参与权重轮转。
-            weights = ({item['accountId']: item['weight'] for item in pool} if pool is not None
-                       else {a.id: a.weight for a in accounts})
-            previous = (json.loads(task.sender_allocation_state or '{}') if pool is not None
-                        else {a.id: a.current_weight for a in accounts})
-            current = {a.id: previous.get(a.id, 0) + weights[a.id] for a in accounts}
-            selected = max(accounts, key=lambda a: (current[a.id], a.id))
-            current[selected.id] -= sum(weights.values())
+            selected_id, current = allocate_sender(task, accounts)
+            selected = next(a for a in accounts if a.id == selected_id)
             if pool is not None:
                 task.sender_allocation_state = json.dumps(current)
             else:

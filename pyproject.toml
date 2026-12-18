@@ -50,6 +50,7 @@ dependencies = [
     "uvicorn==0.41.0",
     "webrtcvad-wheels==2.0.14",
     "websockets>=14.0,<16.0",
+    "msal==1.39.0",
 ]
 
 [tool.setuptools.packages.find]

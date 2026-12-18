@@ -42,6 +42,10 @@ from app.services.reach_email.scheduling import (
     account_send_time,
     followup_send_time,
     manual_reply,
+    plannable_initial,
+    preview_queue,
+    replan_initial,
+    task_interval,
     task_send_time,
 )
 from app.services.reach_email.schema import Content, TaskSettings
@@ -428,7 +432,7 @@ class EmailService:
             "scheduledAt": iso(row.scheduled_at),
             "endedReason": row.ended_reason,
             "recipientCount": row.recipient_count,
-            "sendIntervalSeconds": 86400 / row.daily_limit,
+            "sendIntervalSeconds": task_interval(row).total_seconds(),
             "createdAt": iso(row.created_at),
             "updatedAt": iso(row.updated_at),
         }
@@ -503,11 +507,14 @@ class EmailService:
         task.settings = dump(settings)
         task.daily_limit = data.settings.daily_limit
         task.version += 1
-        if task.status == "running" and task.daily_limit != previous_limit:
+        if task.status in {"running", "scheduled"} and task.daily_limit != previous_limit:
+            stamp = now()
+            await replan_initial(self.db, task, stamp)
             await self.db.execute(update(Message).where(
                 *scope(Message, self.tenant, self.owner), Message.task_id == task.id,
+                Message.direction == "outbound", ~manual_reply(), ~plannable_initial(),
                 Message.status.in_(("queued", "retryable")), Message.error_code.in_(TASK_WAIT_REASONS),
-            ).values(due_at=now(), error_code=None))
+            ).values(due_at=stamp, error_code=None).execution_options(synchronize_session='fetch'))
         if task.status in {"scheduled", "running"} and any(
             previous.get(key) != settings[key]
             for key in ("followUpEnabled", "followUpCount", "followUpIntervalDays")
@@ -728,30 +735,43 @@ class EmailService:
     async def task_result(self, row):
         counts = (
             await self.db.execute(
-                select(Message.status, func.count())
+                select(Message.status, Message.kind, func.count())
                 .where(
                     *scope(Message, self.tenant, self.owner),
                     Message.task_id == row.id,
                     Message.direction == "outbound",
                 )
-                .group_by(Message.status)
+                .group_by(Message.status, Message.kind)
             )
         ).all()
-        totals = dict(counts)
+        totals = {}
+        initial = {}
+        for status, kind, count in counts:
+            totals[status] = totals.get(status, 0) + count
+            if kind == 'initial':
+                initial[status] = count
+        pending = sum(initial.get(key, 0) for key in ('queued', 'retryable', 'sending'))
         pool = json.loads(row.settings).get("senderAccounts") or []
         ready_count = await self.db.scalar(self.query(Account).where(
             Account.id.in_([item["accountId"] for item in pool]), Account.enabled.is_(True),
             Account.smtp_status == "ok", Account.imap_status == "ok",
         ).with_only_columns(func.count(), maintain_column_froms=True)) if pool else 0
         content_updated_at = await self.db.scalar(self.query(Version).where(Version.task_id == row.id).with_only_columns(func.max(Version.created_at)))
+        schedule = await self.send_schedule(row)
+        schedule.setdefault("estimatedInitialFinishAt", None)
         return dict(
             **self.task_json(row),
             contentUpdatedAt=iso(content_updated_at or row.created_at),
             acceptedCount=totals.get("accepted", 0),
             failedCount=totals.get("failed", 0),
             unknownCount=totals.get("unknown", 0),
+            initialAcceptedCount=initial.get("accepted", 0),
+            initialPendingCount=pending,
+            initialFailedCount=initial.get("failed", 0),
+            initialUnknownCount=initial.get("unknown", 0),
+            initialCancelledCount=initial.get("cancelled", 0),
             senderAccountReadyCount=ready_count,
-            **await self.send_schedule(row),
+            **schedule,
         )
 
     async def send_schedule(self, task):
@@ -763,18 +783,24 @@ class EmailService:
         if task.scheduled_at and task.scheduled_at > task_at:
             task_at, task_reason = task.scheduled_at, 'SCHEDULED'
         # 按邮箱和等待原因聚合，不加载整份收件名单；人工回复独立于任务节奏。
-        groups = (await self.db.execute(self.query(Message).where(
+        effective_due = pending_due(Message, Message.due_at, Message.to_email)
+        pending = self.query(Message).where(
             Message.task_id == task.id, Message.direction == "outbound",
             Message.status.in_(("queued", "retryable")), ~manual_reply(),
-        ).with_only_columns(Message.account_id, Message.status, Message.error_code,
-            func.min(pending_due(Message, Message.due_at, Message.to_email)))
-            .group_by(Message.account_id, Message.status, Message.error_code))).all()
+        )
+        unassigned = pending.where(Message.account_id.is_(None))
+        has_unassigned = await self.db.scalar(unassigned.with_only_columns(Message.id).limit(1)) is not None
+        groups = (await self.db.execute(pending.where(Message.account_id.is_not(None)).with_only_columns(
+            Message.account_id, Message.status, Message.error_code, Message.kind,
+            func.min(effective_due), func.max(effective_due), func.count(), func.count(effective_due))
+            .group_by(Message.account_id, Message.status, Message.error_code, Message.kind))).all()
         future = (await self.db.execute(self.query(Lead).where(
             Lead.task_id == task.id, Lead.stopped_reason.is_(None), Lead.next_follow_up_at.is_not(None),
         ).with_only_columns(Lead.account_id, func.min(pending_due(Lead, Lead.next_follow_up_at, Lead.email)))
             .group_by(Lead.account_id))).all()
-        groups.extend((account_id, 'follow_up', None, due) for account_id, due in future)
-        if not groups:
+        groups.extend((account_id, 'follow_up', None, 'follow_up', due, due, 0, 0)
+                      for account_id, due in future)
+        if not groups and not has_unassigned:
             return result
         pool = json.loads(task.settings).get("senderAccounts")
         selected = {item["accountId"] for item in pool} if pool is not None else None
@@ -783,21 +809,32 @@ class EmailService:
         if selected is not None:
             query = query.where(Account.id.in_(selected | fixed))
         accounts = (await self.db.scalars(query)).all()
-        timings = {account.id: await account_send_time(self.db, account, stamp) for account in accounts}
-        pool_ids = selected if selected is not None else set(timings)
-        available_pool = [timings[key] for key in pool_ids if key in timings and timings[key][0] is not None]
-        if not pool_ids <= timings.keys():
-            available_pool = []
-        # 尚未完成权重分配时，不能把已绑定邮件或池中最快邮箱冒充为下一封。
-        if available_pool and any(not account_id for account_id, *_ in groups):
-            result['sendWaitReason'] = '等待分配发件邮箱'
-            return result
-        candidates = []
+        if has_unassigned and pool is None:
+            # 历史任务的全局权重会被其他任务改变，无法据此预测下一封的邮箱。
+            if any(a.enabled and a.smtp_status == a.imap_status == 'ok' for a in accounts):
+                result['sendWaitReason'] = '等待分配发件邮箱'
+                return result
+        timings = {a.id: await account_send_time(self.db, a, stamp)
+                   for a in accounts if a.id in fixed or has_unassigned}
+
+        async def candidates():
+            for group in groups:
+                yield group
+            if has_unassigned:
+                async for row, sender, due in preview_queue(self.db, task, accounts, unassigned):
+                    error = LIMIT_WAIT if due and due > row.due_at else row.error_code
+                    yield sender, row.status, error, row.kind, due, due, 1, int(due is not None)
+
+        earliest = None
+        first_initial = last_initial = None
+        initial_count = 0
+        blocked = False
         paused = False
-        for account_id, status, error, due in groups:
-            if not account_id:
-                continue
+
+        async for account_id, status, error, kind, due, last_due, count, ready in candidates():
             account_at, account_reason = timings.get(account_id, (None, 'TASK_SENDER_UNAVAILABLE'))
+            if kind == 'initial' and (ready < count or account_at is None or error in CREDIT_WAIT_LABELS):
+                blocked = True
             if due is None or account_reason == LIMIT_PAUSED:
                 paused = True
                 continue
@@ -811,14 +848,25 @@ class EmailService:
                 at, reason = task_at, WAIT_LABELS.get(task_reason, "等待定时执行")
             if account_at > stamp and account_at >= at:
                 at, reason = account_at, WAIT_LABELS[account_reason]
+            if kind == 'initial':
+                initial_count += count
+                first_initial = min(first_initial or at, at)
+                last_initial = max(last_initial or at, at, last_due)
             # 最近一次准入拦截不能被时间间隔覆盖；该时间仅表示下次检查机会。
             code = error if status == 'retryable' and error in CREDIT_WAIT_LABELS else None
-            candidates.append((at, CREDIT_WAIT_LABELS.get(code, reason), code))
-        if candidates:
-            at, reason, code = min(candidates, key=lambda item: item[0])
+            if earliest is None or at < earliest[0]:
+                earliest = at, CREDIT_WAIT_LABELS.get(code, reason), code
+
+        if earliest:
+            at, reason, code = earliest
             result.update(nextSendAt=iso(at), sendWaitReason=reason)
             if code:
                 result['sendWaitCode'] = code
+            # 首轮估算不把未来跟进或人工回复算作收件人。实际领取仍复核全部额度。
+            if initial_count and not blocked:
+                result['estimatedInitialFinishAt'] = iso(max(
+                    first_initial + task_interval(task) * (initial_count - 1), last_initial,
+                ))
         else:
             result['sendWaitReason'] = WAIT_LABELS[LIMIT_PAUSED if paused else 'TASK_SENDER_UNAVAILABLE']
         return result
@@ -850,6 +898,7 @@ class EmailService:
                 raise ValueError("定时时间必须晚于当前时间")
         warnings = []
         # Render in bounded pages. Lock on task serializes start/withdraw/edit.
+        interval = task_interval(task)
         offset = 0
         while True:
             leads = (
@@ -864,7 +913,7 @@ class EmailService:
             ).all()
             if not leads:
                 break
-            for lead in leads:
+            for index, lead in enumerate(leads, start=offset):
                 values = json.loads(lead.values)
                 subject, empty1 = render_content(content.subject, values, html=False)
                 html, empty2 = render_content(content.html + "\n" + content.signature, values)
@@ -885,7 +934,8 @@ class EmailService:
                     attachment_ids=dump(content.attachment_ids),
                     message_id=f"<{new_id()}@reach.local>",
                     dedup_key=f"initial:{task.id}:{task.version}:{lead.id}",
-                    due_at=due,
+                    due_at=due + interval * index,
+                    error_code="TASK_SEND_INTERVAL" if index else None,
                 )
                 lead.first_message_id = message.id
             offset += len(leads)
