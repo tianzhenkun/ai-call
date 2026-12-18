@@ -151,7 +151,8 @@ def test_increasing_daily_limit_wakes_only_messages_waiting_for_task_quota(task_
     async def check():
         async with setup() as (worker, sessions):
             async with sessions() as db, db.begin():
-                db.add(Attempt(tenant_id='t', owner_id='o', message_id='prior', account_id='a', task_id='t', status='accepted'))
+                db.add(Attempt(tenant_id='t', owner_id='o', message_id='prior', account_id='a', task_id='t',
+                    status='accepted', created_at=now() - timedelta(hours=13)))
             await change_settings(sessions, task_settings, dailyLimit=1)
             assert await worker.claim('m') is None
             await change_settings(sessions, task_settings, dailyLimit=2)

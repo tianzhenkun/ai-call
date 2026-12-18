@@ -160,7 +160,8 @@ def test_task_identity_versions_and_missing_columns(valid_email_dns, task_settin
     asyncio.run(run())
 
 
-def test_account_credentials_and_used_sender_are_protected():
+@pytest.mark.parametrize('provider', ['custom', 'dingtalk_enterprise', 'feishu_enterprise'])
+def test_account_address_change_preserves_credentials_and_history(provider):
     from app.services.reach_email.models import Account, Message, now
     from app.services.reach_email.schema import AccountInput
     from app.services.reach_email.security import CredentialCipher
@@ -176,6 +177,7 @@ def test_account_credentials_and_used_sender_are_protected():
             service = EmailService(db, "tenant", "owner", key)
             data = AccountInput(
                 name="账号",
+                providerType=provider,
                 email="sender@example.com",
                 smtpHost="smtp.example.com",
                 smtpUsername="sender",
@@ -196,9 +198,10 @@ def test_account_credentials_and_used_sender_are_protected():
                 data.model_copy(update={"smtp_password": "", "imap_password": ""}), account.id
             )
             assert account.smtp_status == "ok"
-            service.add(
+            history = service.add(
                 Message,
                 account_id=account.id,
+                from_email=data.email,
                 dedup_key="sent",
                 message_id="<sent@example.com>",
                 to_email="to@example.com",
@@ -207,11 +210,29 @@ def test_account_credentials_and_used_sender_are_protected():
                 status="accepted",
                 sent_at=now(),
             )
+            account.uidvalidity, account.last_uid, account.last_sync_at = 'old', 99, now()
+            account.smtp_test_result = account.imap_test_result = '{"status":"ok"}'
             await db.flush()
-            with pytest.raises(ValueError, match="邮箱地址"):
-                await service.save_account(
-                    data.model_copy(update={"email": "new@example.com"}), account.id
-                )
+            changed = AccountInput(**dict(data.model_dump(), email='new@example.com',
+                                          smtp_password='', imap_password=''))
+            updated = await service.save_account(changed, account.id)
+            assert updated['id'] == account.id and updated['email'] == 'new@example.com'
+            assert updated['smtpStatus'] == updated['imapStatus'] == 'untested'
+            assert updated['smtpTestResult'] is updated['imapTestResult'] is None
+            assert not updated['available']
+            assert (account.uidvalidity, account.last_uid, account.last_sync_at) == (None, 0, None)
+            assert (history.from_email, history.status, history.account_id) == (data.email, 'accepted', account.id)
+            assert CredentialCipher(key).decrypt(account.secret)['smtp_password'] == 'private-secret'
+            if provider != 'custom':
+                assert updated['smtpUsername'] == updated['imapUsername'] == 'new@example.com'
+            other = await service.save_account(AccountInput(**dict(data.model_dump(), email='other@example.com')))
+            with pytest.raises(ValueError, match='此邮箱已添加'):
+                await service.save_account(AccountInput(**dict(changed.model_dump(), email=other['email'])), account.id)
+            history.status = 'sending'
+            await db.flush()
+            with pytest.raises(ValueError, match='正在发送'):
+                await service.save_account(data, account.id)
+            assert account.email == 'new@example.com'
         await engine.dispose()
 
     asyncio.run(run())
@@ -233,7 +254,7 @@ def test_start_withdraw_stop_and_missing_column_are_atomic(valid_email_dns, task
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         async with sessions() as db:
             service = EmailService(db, "tenant", "owner", Fernet.generate_key().decode())
-            service.add(
+            sender = service.add(
                 Account,
                 name="sender",
                 email="s@example.com",
@@ -248,7 +269,9 @@ def test_start_withdraw_stop_and_missing_column_are_atomic(valid_email_dns, task
             buf = BytesIO()
             book.save(buf)
             imp = await service.import_file("recipients.xlsx", buf.getvalue())
-            task = await service.create_task(TaskInput(name="t", importId=imp["id"], settings=task_settings))
+            task = await service.create_task(TaskInput(name="t", importId=imp["id"], settings={
+                **task_settings, "senderAccounts": [{"accountId": sender.id, "weight": 1}],
+            }))
             task = await service.save_content(
                 task["id"], ContentInput(version=1, subject="hello", html="{{职务}}")
             )

@@ -114,7 +114,7 @@ def test_send_reserves_attempt_and_binds_account_and_followup():
 def test_weighted_assignment_precedes_rate_limits_and_survives_waiting(blocked_by):
     async def check():
         async with setup() as (worker, sessions):
-            stamp = now()
+            stamp = now() + timedelta(seconds=1)
             ids = ['m', *[f'm{i}' for i in range(1, 6)]]
             async with sessions() as db, db.begin():
                 (await db.get(Account, 'a')).interval_seconds = 60
@@ -127,14 +127,15 @@ def test_weighted_assignment_precedes_rate_limits_and_survives_waiting(blocked_b
                 else:
                     setattr(heavy, f'{blocked_by}_limit', 1)
                     db.add(Attempt(tenant_id='t', owner_id='o', message_id='older',
-                        account_id='b', task_id='t', status='accepted', created_at=stamp))
+                        account_id='b', task_id='t', status='accepted', created_at=stamp - timedelta(minutes=30)))
                 for i in range(1, 6):
                     db.add(Lead(id=f'l{i}', tenant_id='t', owner_id='o', task_id='t',
                         email=f'lead{i}@example.com', values='{}', first_message_id=f'm{i}'))
                     db.add(Message(id=f'm{i}', tenant_id='t', owner_id='o', task_id='t',
                         lead_id=f'l{i}', dedup_key=f'initial:l{i}', message_id=f'<m{i}>',
                         to_email=f'lead{i}@example.com', subject='Hello', html='<p>hello</p>'))
-            with patch('app.services.reach_email.worker.transport.send_message', return_value={'status': 'accepted'}) as send:
+            with patch('app.services.reach_email.worker.now', side_effect=lambda: stamp), \
+                 patch('app.services.reach_email.worker.transport.send_message', return_value={'status': 'accepted'}) as send:
                 for identity in ids:
                     await worker.send_one(identity)
                 assert send.call_count == 1
@@ -148,6 +149,7 @@ def test_weighted_assignment_precedes_rate_limits_and_survives_waiting(blocked_b
                         if m.status == 'queued':
                             assert m.attempt_count == 0 and m.due_at > stamp
                 # 账号暂时停用、worker 换实例及重复扫描均不得改派或再次消耗权重。
+                stamp += timedelta(minutes=30)
                 worker = EmailWorker(sessions, worker.cipher, worker.store, worker.ai)
                 async with sessions() as db, db.begin():
                     (await db.get(Account, 'b')).enabled = False
@@ -169,6 +171,9 @@ def test_weighted_assignment_precedes_rate_limits_and_survives_waiting(blocked_b
                     heavy = await db.get(Account, 'b')
                     heavy.enabled, heavy.hourly_limit, heavy.daily_limit = True, 100, 100
                 for _ in range(4):
+                    # 推进时间经过任务间隔，继续检验原有权重和邮箱绑定。
+                    stamp += timedelta(minutes=30)
+                    assert await worker.acquire()
                     async with sessions() as db, db.begin():
                         (await db.get(Account, 'b')).next_send_at = None
                         for m in (await db.scalars(select(Message).where(Message.status == 'queued'))).all():
@@ -631,13 +636,15 @@ def test_dsn_requires_original_message_and_failed_recipient():
             item = incoming()
             item.update(from_email='postmaster@example.com', bounce=True, permanent_bounce=True,
                         in_reply_to='', original_message_id='<first@example.com>',
-                        failed_recipients=['different@example.com'])
+                        failed_recipients=['different@example.com'], delivery_reports=[{
+                            'recipient': 'different@example.com', 'action': 'failed', 'status': '5.1.1'}])
             result = {'uidvalidity': '1', 'last_uid': 1, 'drained': True, 'messages': [item]}
             with patch('app.services.reach_email.worker.transport.sync_messages', return_value=result):
                 await worker.sync_account('a')
                 async with sessions() as db:
                     assert (await db.get(Lead, 'l')).stopped_reason is None
                 item['failed_recipients'] = ['lead@example.com']
+                item['delivery_reports'][0]['recipient'] = 'lead@example.com'
                 await worker.sync_account('a')
             async with sessions() as db:
                 assert (await db.get(Lead, 'l')).stopped_reason == 'permanent_bounce'
@@ -655,7 +662,8 @@ def test_positive_dsn_is_persisted_without_becoming_a_customer_reply():
             item.update(from_email='postmaster@example.com', bounce=True, in_reply_to='',
                 permanent_bounce=True, failed_recipients=['other@example.com'],
                 original_message_id='<first@example.com>', delivery_reports=[{
-                    'recipient': 'lead@example.com', 'action': 'delivered', 'status': '2.0.0'}])
+                    'recipient': 'lead@example.com', 'action': 'delivered', 'status': '2.0.0'}, {
+                    'recipient': 'other@example.com', 'action': 'failed', 'status': '5.1.1'}])
             result = {'uidvalidity': '1', 'last_uid': 1, 'drained': True, 'messages': [item]}
             with patch('app.services.reach_email.worker.transport.sync_messages', return_value=result):
                 await worker.sync_account('a')
@@ -663,6 +671,7 @@ def test_positive_dsn_is_persisted_without_becoming_a_customer_reply():
                 lead = await db.get(Lead, 'l')
                 assert lead.last_reply_at is None and lead.stopped_reason is None
                 receipt = await db.scalar(select(Message).where(Message.delivery_report.is_not(None)))
+                assert receipt.kind == 'receipt'
                 assert receipt.task_id == 't' and json.loads(receipt.delivery_report)['messageId'] == '<first@example.com>'
                 from app.services.reach_email.reporting import summarize
                 stats = summarize((await db.scalars(select(Message))).all())
@@ -883,7 +892,8 @@ def test_followup_limit_applies_after_healthy_account_filter():
     asyncio.run(check())
 
 
-def test_permanent_bounce_suppresses_other_tasks_but_not_other_owner():
+@pytest.mark.parametrize('code', ['5.1.1', '5.7.26'])
+def test_permanent_bounce_suppresses_other_tasks_but_not_other_owner(code):
     from app.services.reach_email.models import Suppression
 
     async def check():
@@ -900,17 +910,24 @@ def test_permanent_bounce_suppresses_other_tasks_but_not_other_owner():
                         to_email='lead@example.com', subject='Hello', html='Hello'))
             item = incoming()
             item.update(from_email='postmaster@example.com', bounce=True, permanent_bounce=True,
-                        original_message_id='<first@example.com>', failed_recipients=['lead@example.com'])
+                        original_message_id='<first@example.com>', failed_recipients=['lead@example.com'],
+                        delivery_reports=[{'recipient': 'lead@example.com', 'action': 'failed', 'status': code}])
             with patch('app.services.reach_email.worker.transport.sync_messages', return_value={
                 'uidvalidity': '1', 'last_uid': 1, 'drained': True, 'messages': [item]}):
                 await worker.sync_account('a')
                 await worker.sync_account('a')
             async with sessions() as db:
                 suppression = (await db.scalars(select(Suppression))).all()
-                assert len(suppression) == 1 and suppression[0].reason == 'permanent_bounce'
-                assert (await db.get(Message, 'same')).status == 'cancelled'
-                assert (await db.get(Lead, 'same')).stopped_reason == 'permanent_bounce'
-                assert (await db.get(Lead, 'same')).next_follow_up_at is None
+                if code == '5.1.1':
+                    assert len(suppression) == 1 and suppression[0].reason == 'permanent_bounce'
+                    assert (await db.get(Message, 'same')).status == 'cancelled'
+                    assert (await db.get(Lead, 'same')).stopped_reason == 'permanent_bounce'
+                    assert (await db.get(Lead, 'same')).next_follow_up_at is None
+                else:
+                    assert suppression == []
+                    assert (await db.get(Message, 'same')).status == 'queued'
+                    assert (await db.get(Lead, 'same')).stopped_reason is None
+                assert (await db.get(Lead, 'l')).stopped_reason == 'permanent_bounce'
                 assert (await db.get(Message, 'other')).status == 'queued'
                 assert (await db.get(Lead, 'other')).stopped_reason is None
     asyncio.run(check())

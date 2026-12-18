@@ -69,7 +69,7 @@ def test_authorization_preserves_secret_and_protocol_status_and_protects_history
             s.add(Message, account_id=identity, dedup_key='history', message_id='<1@example.com>',
                   to_email='recipient@example.com', subject='test', html='test')
             await db.flush()
-            with pytest.raises(ValueError, match='已有邮件记录'):
+            with pytest.raises(ValueError, match='发信或业务关联邮件记录'):
                 await s.delete_account(identity)
             other = await s.save_account(AccountInput(providerType='gmail', email='other@gmail.com', smtpPassword='test'))
             await s.delete_account(other['id'])
@@ -91,5 +91,7 @@ def test_protocol_probe_only_connects_requested_protocol(monkeypatch):
         return conn
     monkeypatch.setattr(transport, '_connect', connect)
     monkeypatch.setattr(transport, '_close', lambda conn: None)
-    assert transport.test_account({}, ('imap',)) == {'imap': {'status': 'ok', 'errorCode': None}}
+    result = transport.test_account({}, ('imap',))
+    assert result == {'imap': {'status': 'ok', 'stage': 'complete', 'errorCode': None,
+                               'message': 'IMAP 连接测试通过。', 'suggestion': ''}}
     assert connected == ['imap']

@@ -14,7 +14,7 @@ from app.services.reach_email.service import EmailService
 
 
 def mail(identifier, **changes):
-    values = dict(id=identifier, message_id=f'<{identifier}>', account_id='a', task_id='t',
+    values = dict(id=identifier, message_id=f'<{identifier}>', provider_message_id=None, account_id='a', task_id='t',
         lead_id='l', direction='outbound', attempt_count=1, from_email='a@example.com',
         to_email='lead@example.com', status='accepted', kind='initial', delivery_report=None,
         in_reply_to='', references='', subject='test')

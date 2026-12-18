@@ -8,13 +8,29 @@ import pytest
 
 os.environ.setdefault("ENVIRONMENT", "dev")
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.reach_email.controller import EmailRouter, service
+from app.api.v1.system.auth.schema import AuthSchema
+from app.api.v1.system.user.model import UserModel
 from app.common.response import ErrorResponse
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user_no_tx
 from app.core.exceptions import CustomException
+
+
+def override_auth(application, *, platform: bool):
+    """仅模拟上游鉴权，保留邮件路由对平台身份的检查和计费归属解析。"""
+    async def auth(request: Request):
+        user = UserModel(user_id=42, tenant_id='t')
+        request.scope.update(user_id=user.user_id, tenant_id=user.tenant_id)
+        if platform:
+            request.scope.update(platform_tenant_id=user.tenant_id, product_code='reach')
+        async with AsyncSession() as db:
+            yield AuthSchema(db=db, user=user, platform_tenant_id=request.scope.get('platform_tenant_id'))
+
+    application.dependency_overrides[get_current_user_no_tx] = auth
 
 
 @pytest.mark.parametrize('method,path', [('post', '/email/tasks'), ('put', '/email/tasks/example')])
@@ -60,19 +76,11 @@ def test_saved_invalid_settings_have_safe_errors_during_execution(monkeypatch, p
     async def session():
         yield DB()
 
-    async def user():
-        return object()
-
-    @application.middleware('http')
-    async def identity(request, call_next):
-        request.scope.update(platform_tenant_id='t', user_id='u', product_code='reach')
-        return await call_next(request)
-
     async def task(self, identifier, lock=False):
         return SimpleNamespace(status='unstarted', version=1, start_key=None, content='{}',
                                settings='{"companyName":"private-company-marker","companyWebsite":"www.example.com","companyDescription":"private-description-marker"}')
 
-    application.dependency_overrides[get_current_user] = user
+    override_auth(application, platform=True)
     monkeypatch.setattr(controller, 'async_db_session', session)
     monkeypatch.setattr(controller, 'encryption_key', lambda: '')
     monkeypatch.setattr(controller.EmailService, 'task', task)
@@ -163,12 +171,8 @@ def test_validation_never_echoes_email_passwords():
 
 def test_development_auth_cannot_bypass_actual_platform_identity():
     application = app()
-
-    async def legacy_user():
-        return object()
-
-    application.dependency_overrides[get_current_user] = legacy_user
+    override_auth(application, platform=False)
     for path in ('/email/tasks', '/email/worker-health'):
         response = TestClient(application).get(path)
         assert response.status_code == 401
-        assert "有效" in response.text
+        assert response.json()['msg'] == '邮件功能需要有效的 REACH 用户和租户身份'
